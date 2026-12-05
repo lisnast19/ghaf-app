@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import apiClient from "../api/client";
 import DashboardTables, { TABLE_TABS } from "./DashboardTables";
 import useFacilityDefault from "../hooks/useFacilityDefault";
+import { readRange, saveRange } from "../utils/period";
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 const AED = (v) => "AED " + Math.round(Number(v || 0)).toLocaleString("en-AE");
@@ -187,7 +188,8 @@ export default function Dashboard() {
     try { return localStorage.getItem("ghaf_dash_facility_id") || ""; } catch { return ""; }
   });
   const isSuperAdmin = useFacilityDefault(facilities, facilityId, setFacilityId);
-  const [range, setRange] = useState({ from: P[2].from, to: P[2].to });
+  const [range, setRange] = useState(() => { const r = readRange(); return { from: r.from, to: r.to }; });
+  useEffect(() => { if (range.from && range.to && range.from <= range.to) saveRange(range); }, [range]);
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);

@@ -2,6 +2,7 @@ import { Fragment, useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import apiClient from "../api/client";
 import DenialDrill from "./DenialDrill";
+import { presets, readRange, saveRange } from "../utils/period";
 
 const TYPES = {
   denial_rate_10: "Denial rate above 10%",
@@ -220,7 +221,7 @@ function FacilityDenialPanel({ a, onClose }) {
         <div className="flex items-start justify-between gap-3">
           <div>
             <p className="gh-eyebrow">Denial rate above 10% · {a.facility_name}</p>
-            <h2 className="font-display text-lg font-semibold text-ink">{a.rate_pct}% <span className="text-sm font-normal text-slate-500">{mon} encounters (3 months ending 3 months ago)</span></h2>
+            <h2 className="font-display text-lg font-semibold text-ink">{a.rate_pct}% <span className="text-sm font-normal text-slate-500">treatment dates {mon}</span></h2>
           </div>
           <div className="flex gap-1.5">
             <button className="gh-btn-secondary gh-btn-sm" disabled={busy || !d} onClick={excel}>{busy ? "Preparing…" : "Excel"}</button>
@@ -474,27 +475,58 @@ function AlertRow({ a, onWhy, onClin }) {
   );
 }
 
-// facilities whose denied amount / remitted amount (after resubmissions, 3 treatment months ending 3 months ago) is above 10%
-function DenialRateCards({ items, onPick }) {
-  const list = items.filter((a) => a.type === "denial_rate_10").sort((a, b) => b.rate_pct - a.rate_pct);
-  if (!list.length) return null;
-  const mon = (m) => (m ? new Date(m + "-01T00:00:00").toLocaleDateString("en-GB", { month: "short", year: "numeric" }) : "");
+// Facilities whose denied amount / remitted amount (after resubmissions) is above 10% for the period chosen on the
+// Dashboard (shared selection, default last 12 months) — the same figures the Dashboard shows for that period.
+function DenialRateCards({ onPick, onOpen }) {
+  const P = useMemo(presets, []);
+  const [range, setRange] = useState(() => { const r = readRange(); return { from: r.from, to: r.to }; });
+  const [d, setD] = useState(null);
+  const [err, setErr] = useState(null);
+  useEffect(() => {
+    if (!range.from || !range.to || range.from > range.to) return;
+    saveRange(range); setD(null); setErr(null);
+    apiClient.get("/alerts/denial-rate", { params: { date_from: range.from, date_to: range.to }, timeout: 180000 })
+      .then((r) => setD(r.data)).catch(() => setErr("Couldn't load denial rates."));
+  }, [range]);
+  const list = (d?.facilities || []).filter((a) => a.above);
+  const field = "gh-input h-8 py-0 text-xs";
   return (
     <section className="space-y-3">
-      <div className="flex flex-wrap items-baseline justify-between gap-2">
-        <h2 className="font-display text-base font-bold text-ink">{list.length} facilit{list.length === 1 ? "y" : "ies"} above 10% denial</h2>
-        <p className="text-xs text-slate-500">Denied amount ÷ remitted amount after resubmissions, 3 treatment months ending 3 months ago</p>
+      <div className="flex flex-wrap items-end justify-between gap-2">
+        <div>
+          <h2 className="font-display text-base font-bold text-ink">
+            {d ? `${list.length} facilit${list.length === 1 ? "y" : "ies"} above 10% denial` : "Facilities above 10% denial"}
+          </h2>
+          <p className="text-xs text-slate-500">Denied amount ÷ remitted amount after resubmissions, treatment dates in the period — same period and figures as the Dashboard</p>
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {P.map((p) => (
+            <button key={p.label} type="button" onClick={() => setRange({ from: p.from, to: p.to })}
+              className={`gh-chip ${p.from === range.from && p.to === range.to ? "gh-chip-brand" : "gh-chip-neutral"}`}>{p.label}</button>
+          ))}
+          <input type="date" className={field} value={range.from} max={range.to} aria-label="Treatment from"
+            onChange={(e) => setRange((r) => ({ ...r, from: e.target.value }))} />
+          <span className="text-xs text-slate-400">to</span>
+          <input type="date" className={field} value={range.to} min={range.from} aria-label="Treatment to"
+            onChange={(e) => setRange((r) => ({ ...r, to: e.target.value }))} />
+        </div>
       </div>
+      {err && <p className="text-sm text-denied">{err}</p>}
+      {!d && !err && <p className="text-sm text-slate-500">Loading…</p>}
+      {d && !list.length && <p className="text-sm text-slate-500">No facility above 10% for this period.</p>}
       <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
         {list.map((a) => (
-          <button key={a.facility_id} onClick={() => onPick(a.facility_name)} title={a.detail}
-            className={`gh-card relative overflow-hidden p-4 text-left transition hover:shadow-md ${a.rate_pct > 15 ? "border-l-4 border-l-denied" : "border-l-4 border-l-pending"}`}>
+          <div key={a.facility_id} title={a.detail}
+            className={`gh-card relative overflow-hidden p-4 text-left ${a.rate_pct > 15 ? "border-l-4 border-l-denied" : "border-l-4 border-l-pending"}`}>
             <p className="truncate text-sm font-semibold text-ink">{a.facility_name}</p>
             <p className={`mt-1 font-display text-3xl font-bold tabular-nums ${a.rate_pct > 15 ? "text-denied" : "text-pending"}`}>{a.rate_pct}%</p>
-            <p className="text-xs text-slate-500">denial · {a.month_label || mon(a.month)}</p>
+            <p className="text-xs text-slate-500">AED {Math.round(a.denied).toLocaleString()} of AED {Math.round(a.remitted).toLocaleString()} remitted</p>
             {a.detail && <p className="mt-2 line-clamp-3 text-xs text-slate-600">{a.detail}</p>}
-            <p className="mt-2 text-xs font-semibold text-ghaf-700">Show this facility's alerts →</p>
-          </button>
+            <div className="mt-2 flex gap-3 text-xs font-semibold text-ghaf-700">
+              <button type="button" onClick={() => onOpen(a)}>Where the denials are →</button>
+              <button type="button" onClick={() => onPick(a.facility_name)}>This facility's alerts</button>
+            </div>
+          </div>
         ))}
       </div>
     </section>
@@ -558,7 +590,7 @@ export default function Alerts() {
           <p className="gh-eyebrow">Overview</p>
           <h1 className="gh-h1">Facility alerts</h1>
           <p className="mt-1 max-w-3xl text-sm text-slate-500">
-            What needs action at each facility: denial spikes to resubmit within 21 days, denial above 10% (3 months ending 3 months ago),
+            What needs action at each facility: denial spikes to resubmit within 21 days, denial above 10% (Dashboard period),
             clinician denial patterns, overdue RAs and missed submissions, with who should act. Checked hourly
             against each facility's own usual levels and DHA SN 03/2019.
           </p>
@@ -580,7 +612,7 @@ export default function Alerts() {
               tone={summary.wkLines ? "border-l-4 border-l-pending" : ""} />
           </div>
 
-          <DenialRateCards items={all} onPick={(name) => setFac(name)} />
+          <DenialRateCards onPick={(name) => setFac(name)} onOpen={(a) => setClin(a)} />
 
           <details className="gh-card p-4 text-sm text-slate-700">
             <summary className="cursor-pointer font-medium text-ink">How denials are handled (DHA SN 03/2019)</summary>
@@ -661,7 +693,7 @@ export default function Alerts() {
                       <tr>
                         <th className="py-2 pr-3">Facility</th><th className="py-2 pr-3">Submits (first submissions)</th>
                         <th className="py-2 pr-3">Alert if no new claims</th><th className="py-2 pr-3">Last month's services by now</th>
-                        <th className="py-2 pr-3">First-RA denial, last 30 days (usual → alert)</th><th className="py-2 pr-3" title="Denied amount ÷ remitted amount after resubmissions, 3 treatment months ending 3 months ago; limit 10%">Denial (3 months)</th><th className="py-2 pr-3">RA ≤ 45 days (usual → alert)</th>
+                        <th className="py-2 pr-3">First-RA denial, last 30 days (usual → alert)</th><th className="py-2 pr-3" title="Denied amount ÷ remitted amount after resubmissions, last 12 months (Dashboard default); limit 10%">Denial (last 12 months)</th><th className="py-2 pr-3">RA ≤ 45 days (usual → alert)</th>
                         <th className="py-2 pr-3">Paid at 1st RA (usual → alert)</th><th className="py-2">No RA &gt; 45 d</th>
                       </tr>
                     </thead>

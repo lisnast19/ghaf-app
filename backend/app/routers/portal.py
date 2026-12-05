@@ -404,6 +404,8 @@ def portal_dashboard(months: int = Query(12, ge=3, le=24), facility_id: Optional
     from app.routers.dashboard import _SQL, COUNTS, AMOUNTS
     from app.routers.alerts import _dd_desc
     from app.services.payer_names import payer_name as _pn
+    from app.services import claim_cycle
+    claim_cycle.ensure(db)   # install the shared function before this session first uses it
     fids = _facility_ids(pt)
     fid = facility_id if facility_id in fids else fids[0]
     fac = db.get(Facility, fid)
@@ -414,31 +416,13 @@ def portal_dashboard(months: int = Query(12, ge=3, le=24), facility_id: Optional
     ms = [{"month": r["m"], **{k: int(r[k] or 0) for k in COUNTS}, **{k: round(float(r[k] or 0), 2) for k in AMOUNTS}}
           for r in rows]
     total = {k: sum(m[k] for m in ms) for k in COUNTS + AMOUNTS}
-    # Unpaid amount by denial code and payer, reconciled to the Denied card: per service line, net minus all
-    # payments across RAs (identical RA loads once), coded with the line's latest denial code; then each claim's
-    # lines are scaled so they add up to that claim's Denied amount (net - all payments, as on the card).
-    agg = db.execute(_text("""
-        WITH c AS (SELECT DISTINCT ON (claim_id) claim_id, coalesce(net_amount, 0) net,
-                          upper(coalesce(nullif(receiver_id, ''), payer_id)) payer
-                   FROM claims WHERE facility_id = :f AND encounter_start >= :d0 AND encounter_start < :d1
-                   ORDER BY claim_id, submission_date DESC NULLS LAST, id DESC),
-        ra AS (SELECT DISTINCT ON (r.claim_id, r.ra_file_id, r.net_amount, r.paid_amount, r.denial_amount)
-                      r.id, r.claim_id, coalesce(r.paid_amount, 0) paid, r.remittance_date
-               FROM remittances r JOIN c USING (claim_id) WHERE r.facility_id = :f),
-        cd AS (SELECT c.claim_id, c.payer, c.net - least(greatest(sum(ra.paid), 0), c.net) denied
-               FROM c JOIN ra USING (claim_id) GROUP BY c.claim_id, c.payer, c.net),
-        ln AS (SELECT ra.claim_id, ad.activity_id,
-                      max(coalesce(ad.net, 0)) net, sum(coalesce(ad.paid_amount, 0)) paid,
-                      (array_agg(nullif(ad.denial_code, '') ORDER BY ra.remittance_date DESC, ra.id DESC))[1] code
-               FROM ra JOIN remittance_activity_details ad ON ad.remittance_id_fk = ra.id
-               GROUP BY ra.claim_id, ad.activity_id),
-        lu AS (SELECT claim_id, coalesce(code, 'No code') code, greatest(net - paid, 0) amt FROM ln),
-        s AS (SELECT claim_id, sum(amt) tot FROM lu GROUP BY 1)
-        SELECT lu.code, cd.payer,
-               sum(CASE WHEN s.tot > 0.01 THEN lu.amt * cd.denied / s.tot ELSE 0 END) amt, count(*) n
-        FROM lu JOIN s USING (claim_id) JOIN cd USING (claim_id)
-        WHERE cd.denied > 0.01 AND lu.amt > 0.01 GROUP BY 1, 2
-    """), {"f": fid, "d0": d0, "d1": d1 + timedelta(days=1)}).all()
+    # Denied amount by denial code and payer - the shared calculation (Dashboard, Denial trends): claims treated in
+    # the period (original treatment date), denied after resubmissions (Final Rejection + Resub Rejected), spread
+    # over each claim's denied lines by their latest denial code. RAs are never de-duplicated.
+    from app.routers.denial_trends import _aggregate
+    from types import SimpleNamespace as _NS
+    agg = [_NS(code=r["code"], payer=r["payer"], amt=r["amount"], n=r["lines"])
+           for r in _aggregate(db, fid, None, d0, d1 + timedelta(days=1))]
     tot = float(total.get("denied") or 0) or 1
     by_code, by_payer = {}, {}
     for r in agg:

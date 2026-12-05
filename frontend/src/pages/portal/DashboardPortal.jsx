@@ -261,8 +261,8 @@ export default function DashboardPortal() {
             </section>
 
             <div className="grid gap-6 lg:grid-cols-2">
-              <Share title="Why claims are denied (unpaid amount)" rows={d.denial_reasons} name={(r) => r.code} desc={(r) => r.description} />
-              <Share title="Unpaid amount by payer" rows={d.payers} name={(r) => r.payer} />
+              <Share title="Why claims are denied (denied amount, same as the Denied card)" rows={d.denial_reasons} name={(r) => r.code} desc={(r) => r.description} />
+              <Share title="Denied amount by payer" rows={d.payers} name={(r) => r.payer} />
             </div>
 
             <p className="text-center text-xs text-slate-500">Figures as of {d.as_of}. Denied = net not paid after all remittance advices, including resubmissions.</p>

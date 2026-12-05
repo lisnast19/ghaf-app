@@ -417,7 +417,7 @@ def _compute(db: Session, today: date) -> dict:  # today can be set in the past 
     # (Reconciliation of re-denied claims is not a facility alert: it belongs to the resubmission /
     #  reconciliation worklists. Spikes above count only NEW denials, so re-denials don't inflate them.)
 
-    # ---- 1e/1f. Clinician patterns (NEW denials, last 90 days, MNEC = medical-necessity denials) ---------
+    # ---- 1e/1f. Clinician patterns (Dashboard basis: last 12 months treated, denied after resubmissions, AED) ---
     # Clinician-driven denials are medical-necessity (MNEC) denials, so the clinician checks count MNEC only,
     # except the consultation-rule check, which looks at consultation-code denials (billing rules).
     #   clinician_pattern  service x principal Dx denied (MNEC) far more than the facility's other clinicians
@@ -427,67 +427,50 @@ def _compute(db: Session, today: date) -> dict:  # today can be set in the past 
     #   clinician_unspec   share of visits with an unspecified principal Dx vs peers, with MNEC/CODE denials
     # Each clinician alert also carries: payer spread (one payer or all), MNEC rate by RA month, and the
     # clinician's Documentation review findings.
-    _CL_CTE = """
-        WITH r AS (
-          SELECT r.id, r.facility_id, r.claim_id, r.remittance_date FROM remittances r
-          WHERE r.remittance_date >= :s AND r.facility_id = ANY(:ids)
-            AND NOT EXISTS (SELECT 1 FROM claims x WHERE x.facility_id = r.facility_id AND x.claim_id = r.claim_id
-                            AND x.resubmission_key <> '' AND x.submission_date::date < r.remittance_date::date)),
-        c AS (
-          SELECT DISTINCT ON (c.facility_id, c.claim_id) c.id, c.facility_id, c.claim_id, c.clinician_id,
-                 c.clinician_name, upper(coalesce(nullif(c.receiver_id, ''), c.payer_id)) rec
-          FROM claims c JOIN (SELECT DISTINCT facility_id, claim_id FROM r) k USING (facility_id, claim_id)
-          WHERE c.resubmission_key = '' ORDER BY c.facility_id, c.claim_id, c.id),
-        dx AS (
-          SELECT DISTINCT ON (d.claim_id_fk) d.claim_id_fk, d.diagnosis_code FROM claim_diagnoses d
-          JOIN c ON c.id = d.claim_id_fk
-          ORDER BY d.claim_id_fk, (d.diagnosis_type ILIKE ANY (ARRAY['principal','primary'])) DESC, d.sequence_no NULLS LAST)
-    """
-    # build the clinician base (90-day first-submission RAs, claims, principal Dx) once instead of in each query
-    _P0 = {"s": today - timedelta(days=90), "ids": ids}
-    db.execute(text("DROP TABLE IF EXISTS _cl_r, _cl_c, _cl_dx"))
-    for _t in ("r", "c", "dx"):
-        db.execute(text(f"CREATE TEMP TABLE _cl_{_t} AS " + _CL_CTE + f" SELECT * FROM {_t}"), _P0)
-    db.execute(text("CREATE INDEX ON _cl_r (facility_id, claim_id); CREATE INDEX ON _cl_r (id);"
-                    " CREATE INDEX ON _cl_c (facility_id, claim_id); CREATE INDEX ON _cl_c (id);"
-                    " CREATE INDEX ON _cl_dx (claim_id_fk); ANALYZE _cl_r; ANALYZE _cl_c; ANALYZE _cl_dx"))
-    _CL_CTE = "WITH r AS (SELECT * FROM _cl_r), c AS (SELECT * FROM _cl_c), dx AS (SELECT * FROM _cl_dx) "
-    _MN ="ad.denial_code ILIKE 'MNEC%' AND coalesce(ad.net, 0) - coalesce(ad.paid_amount, 0) > 0.01"
-    _DEN = "coalesce(ad.denial_code, '') <> '' AND coalesce(ad.net, 0) - coalesce(ad.paid_amount, 0) > 0.01"
-    _AMT = "greatest(coalesce(ad.net, 0) - coalesce(ad.paid_amount, 0), 0)"
-    _P = {"s": today - timedelta(days=90), "ids": ids}
-    rows = db.execute(text(_CL_CTE + f"""
-        SELECT r.facility_id, coalesce(nullif(a.clinician_id, ''), c.clinician_id) clin, max(c.clinician_name) clin_name,
-               ad.activity_code act, max(a.activity_description) act_desc, dx.diagnosis_code dx, c.rec,
-               count(*) n,
-               count(*) FILTER (WHERE {_DEN}) den,
-               coalesce(sum({_AMT}) FILTER (WHERE {_DEN}), 0) amt,
+    # Dashboard basis (user rule, 6 Dec 2026): claims TREATED in the Dashboard's default period (last 12 months,
+    # original treatment date) that have at least one RA; a line's denied AED = the claim's denied after
+    # resubmissions (Final Rejection + Resub Rejected, claim_outcome) spread over its coded lines; code = the line's
+    # latest denial code. Every rate = denied AED / remitted AED (line net). RAs are never de-duplicated.
+    # Line counts are kept only as evidence thresholds.
+    from ..services import claim_cycle as _cc_mod
+    _cc_mod.ensure(db)
+    _CL_D0, _CL_D1 = _month_start(today, 11), today + timedelta(days=1)
+    db.execute(text("DROP TABLE IF EXISTS _cl_l"))
+    db.execute(text(_CL_L_SQL), {"d0": _CL_D0, "d1": _CL_D1, "ids": ids})
+    db.execute(text("DROP TABLE IF EXISTS _cl_dx"))
+    db.execute(text("""
+        CREATE TEMP TABLE _cl_dx AS
+        SELECT DISTINCT ON (d.claim_id_fk) d.claim_id_fk, d.diagnosis_code FROM claim_diagnoses d
+        JOIN (SELECT DISTINCT cpk FROM _cl_l) k ON k.cpk = d.claim_id_fk
+        ORDER BY d.claim_id_fk, (d.diagnosis_type ILIKE ANY (ARRAY['principal','primary'])) DESC, d.sequence_no NULLS LAST"""))
+    db.execute(text("CREATE INDEX ON _cl_l (facility_id, clin); CREATE INDEX ON _cl_dx (claim_id_fk); ANALYZE _cl_l; ANALYZE _cl_dx"))
+    _MN = "code ILIKE 'MNEC%'"
+    _P = {}
+    rows = db.execute(text(f"""
+        SELECT l.facility_id, l.clin, max(l.clin_name) clin_name, l.act, max(l.act_desc) act_desc, dx.diagnosis_code dx, l.rec,
+               count(*) n, coalesce(sum(l.net), 0) net,
+               count(*) FILTER (WHERE l.code IS NOT NULL) den,
+               coalesce(sum(l.den), 0) amt,
                count(*) FILTER (WHERE {_MN}) mden,
-               coalesce(sum({_AMT}) FILTER (WHERE {_MN}), 0) mamt,
-               coalesce(sum({_AMT}) FILTER (WHERE ad.denial_code ILIKE 'CODE%'), 0) codeamt,
-               mode() WITHIN GROUP (ORDER BY ad.denial_code) FILTER (WHERE {_MN}) mcode,
-               mode() WITHIN GROUP (ORDER BY ad.denial_code) FILTER (WHERE {_DEN}) code
-        FROM r JOIN remittance_activity_details ad ON ad.remittance_id_fk = r.id
-        JOIN c ON c.facility_id = r.facility_id AND c.claim_id = r.claim_id
-        LEFT JOIN claim_activities a ON a.claim_id_fk = c.id AND a.activity_id = ad.activity_id
-        LEFT JOIN dx ON dx.claim_id_fk = c.id
-        WHERE dx.diagnosis_code IS NOT NULL AND coalesce(ad.activity_code, '') <> ''
-        GROUP BY r.facility_id, 2, ad.activity_code, dx.diagnosis_code, c.rec
-    """), _P).all()
-    trend_rows = db.execute(text(_CL_CTE + f"""
-        SELECT r.facility_id, coalesce(nullif(a.clinician_id, ''), c.clinician_id) clin,
-               to_char(r.remittance_date, 'YYYY-MM') m, count(*) n, count(*) FILTER (WHERE {_MN}) mden
-        FROM r JOIN remittance_activity_details ad ON ad.remittance_id_fk = r.id
-        JOIN c ON c.facility_id = r.facility_id AND c.claim_id = r.claim_id
-        LEFT JOIN claim_activities a ON a.claim_id_fk = c.id AND a.activity_id = ad.activity_id
-        GROUP BY 1, 2, 3
-    """), _P).all()
-    visit_rows = db.execute(text(_CL_CTE + """
-        SELECT c.facility_id, c.clinician_id clin, count(DISTINCT c.id) claims,
-               count(DISTINCT c.id) FILTER (WHERE dx.diagnosis_code ~ '^R' OR dx.diagnosis_code ~ '\\.9$'
+               coalesce(sum(l.den) FILTER (WHERE {_MN}), 0) mamt,
+               coalesce(sum(l.den) FILTER (WHERE l.code ILIKE 'CODE%'), 0) codeamt,
+               mode() WITHIN GROUP (ORDER BY l.code) FILTER (WHERE {_MN}) mcode,
+               mode() WITHIN GROUP (ORDER BY l.code) FILTER (WHERE l.code IS NOT NULL) code
+        FROM _cl_l l LEFT JOIN _cl_dx dx ON dx.claim_id_fk = l.cpk
+        WHERE dx.diagnosis_code IS NOT NULL AND coalesce(l.act, '') <> ''
+        GROUP BY l.facility_id, l.clin, l.act, dx.diagnosis_code, l.rec
+    """)).all()
+    trend_rows = db.execute(text(f"""
+        SELECT facility_id, clin, to_char(enc, 'YYYY-MM') m, coalesce(sum(net), 0) n,
+               coalesce(sum(den) FILTER (WHERE {_MN}), 0) mden
+        FROM _cl_l GROUP BY 1, 2, 3
+    """)).all()
+    visit_rows = db.execute(text("""
+        SELECT l.facility_id, l.clin, count(DISTINCT l.cpk) claims,
+               count(DISTINCT l.cpk) FILTER (WHERE dx.diagnosis_code ~ '^R' OR dx.diagnosis_code ~ '\\.9$'
                                             OR dx.diagnosis_code ~ '^[A-Z][0-9]{2}\\.?9$') unspec
-        FROM c LEFT JOIN dx ON dx.claim_id_fk = c.id GROUP BY 1, 2
-    """), _P).all()
+        FROM _cl_l l LEFT JOIN _cl_dx dx ON dx.claim_id_fk = l.cpk GROUP BY 1, 2
+    """)).all()
     doc_rows = db.execute(text("""
         SELECT facility_id, upper(clinician_id) clin, count(*) n, mode() WITHIN GROUP (ORDER BY category) cat,
                max(month) last_month, coalesce(sum(amount_at_risk), 0) risk
@@ -496,24 +479,17 @@ def _compute(db: Session, today: date) -> dict:  # today can be set in the past 
     """), {"ids": ids, "m": _month_start(today, 4).strftime("%Y-%m")}).all()
     _CONS_CODES = ["9", "10", "11", "12", "13", "14", "9.01", "9.02", "10.01", "10.02", "11.01", "11.02",
                    "22", "23", "24", "25"]
-    # consultation-rule denials counted per line (PRCE / CLAI / MNEC), with the gap to the patient's previous visit
-    cons_rows = db.execute(text(_CL_CTE + f"""
-        SELECT r.facility_id, coalesce(nullif(a.clinician_id, ''), c.clinician_id) clin, ad.denial_code code, c.rec,
-               ad.activity_code act,
-               coalesce(ad.denial_description, '') reason,
-               count(*) den, coalesce(sum({_AMT}), 0) amt,
-               count(*) FILTER (WHERE EXISTS (SELECT 1 FROM claims p WHERE p.facility_id = r.facility_id
-                   AND p.member_id = cl.member_id AND coalesce(cl.member_id, '') <> '' AND p.resubmission_key = ''
-                   AND p.encounter_start::date < cl.encounter_start::date
-                   AND p.encounter_start::date >= cl.encounter_start::date - 30)) prior30
-        FROM r JOIN remittance_activity_details ad ON ad.remittance_id_fk = r.id
-        JOIN c ON c.facility_id = r.facility_id AND c.claim_id = r.claim_id
-        JOIN claims cl ON cl.id = c.id
-        LEFT JOIN claim_activities a ON a.claim_id_fk = c.id AND a.activity_id = ad.activity_id
-        WHERE ad.activity_code = ANY(:cc) AND ad.denial_code ~* '^(PRCE|CLAI|MNEC)' AND {_DEN}
+    # consultation-rule denials (PRCE / CLAI / MNEC) on consultation lines, with the gap to the previous visit
+    cons_rows = db.execute(text("""
+        SELECT l.facility_id, l.clin, l.code, l.rec, l.act, coalesce(l.reason, '') reason,
+               count(*) den, coalesce(sum(l.den), 0) amt,
+               count(*) FILTER (WHERE EXISTS (SELECT 1 FROM claims p WHERE p.facility_id = l.facility_id
+                   AND p.member_id = l.member_id AND l.member_id <> '' AND p.resubmission_key = ''
+                   AND p.encounter_start::date < l.enc AND p.encounter_start::date >= l.enc - 30)) prior30
+        FROM _cl_l l
+        WHERE l.act = ANY(:cc) AND l.code ~* '^(PRCE|CLAI|MNEC)'
         GROUP BY 1, 2, 3, 4, 5, 6
-    """), {**_P, "cc": _CONS_CODES}).all()
-    # keep only lines whose payer reason is a visit rule (not lab frequency, referral, licence ... on the same claim)
+    """), {"cc": _CONS_CODES}).all()
     from ..services.denial_category import classify
     _cc = {}
 
@@ -523,23 +499,20 @@ def _compute(db: Session, today: date) -> dict:  # today can be set in the past 
             _cc[k] = classify(k[0], k[1], "Consultation visit rules", k[2])[0] == "Consultation visit rules"
         return _cc[k]
     cons_rows = [r for r in cons_rows if _visit_rule(r)]
-    # lab lines: repeated for the same member within 180 days? (MNEC denial rate repeat vs first-time)
-    rep_rows = db.execute(text(_CL_CTE + f"""
-        SELECT r.facility_id, coalesce(nullif(a.clinician_id, ''), c.clinician_id) clin, ad.activity_code act,
-               count(*) n, count(*) FILTER (WHERE {_MN}) den,
-               count(*) FILTER (WHERE rp) rn, count(*) FILTER (WHERE rp AND {_MN}) rden
-        FROM r JOIN remittance_activity_details ad ON ad.remittance_id_fk = r.id
-        JOIN c ON c.facility_id = r.facility_id AND c.claim_id = r.claim_id
-        JOIN claims cl ON cl.id = c.id
-        LEFT JOIN claim_activities a ON a.claim_id_fk = c.id AND a.activity_id = ad.activity_id
+    # lab lines repeated for the same member within 180 days: MNEC denied AED / remitted AED, repeat vs first-time
+    rep_rows = db.execute(text(f"""
+        SELECT l.facility_id, l.clin, l.act,
+               count(*) cnt, count(*) FILTER (WHERE rp) rcnt,
+               coalesce(sum(l.net), 0) n, coalesce(sum(l.den) FILTER (WHERE {_MN}), 0) den,
+               coalesce(sum(l.net) FILTER (WHERE rp), 0) rn, coalesce(sum(l.den) FILTER (WHERE rp AND {_MN}), 0) rden
+        FROM _cl_l l
         CROSS JOIN LATERAL (SELECT EXISTS (SELECT 1 FROM claims p JOIN claim_activities pa ON pa.claim_id_fk = p.id
-                   WHERE p.facility_id = r.facility_id AND p.member_id = cl.member_id AND coalesce(cl.member_id, '') <> ''
-                   AND p.resubmission_key = '' AND pa.activity_code = ad.activity_code
-                   AND p.encounter_start::date < cl.encounter_start::date
-                   AND p.encounter_start::date >= cl.encounter_start::date - 180) rp) z
-        WHERE ad.activity_code ~ '^8[0-9]{{4}}$'
+                   WHERE p.facility_id = l.facility_id AND p.member_id = l.member_id AND l.member_id <> ''
+                   AND p.resubmission_key = '' AND pa.activity_code = l.act
+                   AND p.encounter_start::date < l.enc AND p.encounter_start::date >= l.enc - 180) rp) z
+        WHERE l.act ~ '^8[0-9]{{4}}$'
         GROUP BY 1, 2, 3
-    """), _P).all()
+    """)).all()
     rep = {(r.facility_id, r.clin, r.act): r for r in rep_rows}
     from ..services.payer_names import payer_name as _pn3
     from collections import defaultdict as _dd3
@@ -548,7 +521,7 @@ def _compute(db: Session, today: date) -> dict:  # today can be set in the past 
     trend = _dd3(dict)
     for r in trend_rows:
         if r.clin:
-            trend[(r.facility_id, r.clin)][r.m] = (r.n, r.mden)
+            trend[(r.facility_id, r.clin)][r.m] = (float(r.n or 0), float(r.mden or 0))
     docs = {(r.facility_id, r.clin): r for r in doc_rows}
 
     def is_unspec(dxc):
@@ -585,7 +558,7 @@ def _compute(db: Session, today: date) -> dict:  # today can be set in the past 
             first = t[ms[0]][1] / t[ms[0]][0] if t[ms[0]][0] else 0
             last = t[ms[-1]][1] / t[ms[-1]][0] if t[ms[-1]][0] else 0
             dirn = "falling" if last < first - 0.05 else "rising" if last > first + 0.05 else "steady"
-            out.append(f"MNEC rate by RA month: {' · '.join(parts)} ({dirn})")
+            out.append(f"MNEC denied % of remitted by treatment month: {' · '.join(parts)} ({dirn})")
         d = docs.get((fid, clin.upper()))
         if d:
             out.append(f"Documentation review: {d.n:,} findings up to {d.last_month}, mostly '{(d.cat or '').split('. ', 1)[-1]}'"
@@ -624,12 +597,12 @@ def _compute(db: Session, today: date) -> dict:  # today can be set in the past 
         if kind == "clinician_tests":
             tc = d["top_cpt"][0] if d["top_cpt"] else None
             r = rep.get((fid, clin, tc["code"])) if tc else None
-            if r and r.rn >= 10 and r.den and r.n > r.rn:
+            if r and r.rcnt >= 10 and r.den > 0.01 and r.rn > 0.01 and r.n - r.rn > 0.01:
                 rr, fr = r.rden / r.rn, (r.den - r.rden) / (r.n - r.rn)
                 if rr >= fr + 0.10 and r.rden / r.den >= 0.3:
                     return {"cause": "repeat", "label": "Repeat test ≤ 6 months",
-                            "evidence": [{"v": f"{rr:.0%} vs {fr:.0%}", "l": f"{tc['code']} denied: repeat vs first test"},
-                                         {"v": f"{r.rden}/{r.den}", "l": f"denied {tc['code']} were repeats"}],
+                            "evidence": [{"v": f"{rr:.0%} vs {fr:.0%}", "l": f"{tc['code']} denied % of remitted AED: repeat vs first test"},
+                                         {"v": f"{r.rden / r.den:.0%}", "l": f"of the denied {tc['code']} AED were repeats"}],
                             "act": "Clinician + scrubber repeat-test check"}
             return {"cause": "habit", "label": "Ordering habit",
                     "evidence": [{"v": f"{d['tests_per_visit']} vs {d['peers_tests_per_visit']}", "l": "tests per visit vs peers"}]
@@ -650,26 +623,26 @@ def _compute(db: Session, today: date) -> dict:  # today can be set in the past 
                 "act": "Review a sample of claims"}
 
     # -- service x principal Dx patterns (MNEC) --
-    pair_tot = _dd3(lambda: [0, 0])
+    pair_tot = _dd3(lambda: [0.0, 0.0, 0])   # remitted AED, MNEC denied AED, lines
     cl = {}
     for r in rows:
-        pair_tot[(r.facility_id, r.act, r.dx)][0] += r.n
-        pair_tot[(r.facility_id, r.act, r.dx)][1] += r.mden
+        pt = pair_tot[(r.facility_id, r.act, r.dx)]
+        pt[0] += float(r.net or 0); pt[1] += float(r.mamt or 0); pt[2] += r.n
         k = (r.facility_id, r.clin, r.act, r.dx)
-        x = cl.setdefault(k, {"n": 0, "den": 0, "amt": 0.0, "name": r.clin_name, "act_desc": r.act_desc,
+        x = cl.setdefault(k, {"n": 0, "den": 0, "net": 0.0, "amt": 0.0, "name": r.clin_name, "act_desc": r.act_desc,
                               "payers": _dd3(float), "codes": _dd3(int)})
-        x["n"] += r.n; x["den"] += r.mden; x["amt"] += float(r.mamt or 0)
+        x["n"] += r.n; x["den"] += r.mden; x["net"] += float(r.net or 0); x["amt"] += float(r.mamt or 0)
         x["payers"][r.rec] += float(r.mamt or 0)
         if r.mcode: x["codes"][r.mcode] += r.mden
     by_clin = _dd3(list)
     for (fid, clin, act, dx), x in cl.items():
-        if not clin or x["n"] < 15 or x["den"] < 10 or x["amt"] < 500:
+        if not clin or x["n"] < 15 or x["den"] < 10 or x["amt"] < 500 or x["net"] <= 0.01:
             continue
-        rate = x["den"] / x["n"]
-        tn, td = pair_tot[(fid, act, dx)]
-        on, od = tn - x["n"], td - x["den"]
-        orate = od / on if on else None
-        if on >= 10:
+        rate = min(1.0, x["amt"] / x["net"])                     # MNEC denied AED / remitted AED
+        tn, td, tc_ = pair_tot[(fid, act, dx)]
+        on, od, ocnt = tn - x["net"], td - x["amt"], tc_ - x["n"]
+        orate = od / on if on > 0.01 else None
+        if ocnt >= 10 and orate is not None:
             if not (rate >= 0.5 and rate - orate >= 0.25):
                 continue
         elif rate < 0.7:
@@ -677,8 +650,9 @@ def _compute(db: Session, today: date) -> dict:  # today can be set in the past 
         payer = max(x["payers"], key=x["payers"].get) if x["payers"] else None
         by_clin[(fid, clin)].append({
             "activity_code": act, "activity": x["act_desc"], "diagnosis_code": dx, "lines": x["n"], "denied": x["den"],
+            "remitted": round(x["net"], 2),
             "rate_pct": round(100 * rate), "others_rate_pct": round(100 * orate) if orate is not None else None,
-            "others_lines": on, "amount": round(x["amt"], 2), "payer": payer, "payer_name": _pn3(payer) if payer else None,
+            "others_lines": ocnt, "amount": round(x["amt"], 2), "payer": payer, "payer_name": _pn3(payer) if payer else None,
             "denial_code": max(x["codes"], key=x["codes"].get) if x["codes"] else None, "name": x["name"],
             "_payers": dict(x["payers"])})
     per_fac = _dd3(int)
@@ -696,9 +670,9 @@ def _compute(db: Session, today: date) -> dict:  # today can be set in the past 
         add(fid, "clinician_pattern", "medium",
             f"{name.title() + ' ' if name else ''}({clin}): {len(pats)} service × diagnosis pattern{'s' if len(pats) > 1 else ''} "
             f"denied as not medically necessary far more than other clinicians",
-            f"Top: {top['activity_code']} with {top['diagnosis_code']} — {top['denied']} of {top['lines']} lines denied MNEC "
+            f"Top: {top['activity_code']} with {top['diagnosis_code']} — AED {top['amount']:,.0f} of AED {top['remitted']:,.0f} remitted denied MNEC "
             f"({top['rate_pct']}%" + (f" vs {top['others_rate_pct']}% for other clinicians" if top['others_rate_pct'] is not None else "")
-            + f"). AED {tot:,.0f} across these patterns in 90 days (new denials only).",
+            + f"). AED {tot:,.0f} across these patterns; claims treated in the last 12 months, denied after resubmissions.",
             "/denial-trends", round(tot), None)
         alerts[-1].update(clinician=clin, clinician_name=name, patterns=pats[:6], facts=facts_for(fid, clin, pay),
                           insight=insight_for("clinician_pattern", fid, clin, None, pay))
@@ -710,8 +684,8 @@ def _compute(db: Session, today: date) -> dict:  # today can be set in the past 
 
     def is_lab(a):
         return bool(a) and len(a) == 5 and a.isdigit() and 80000 <= int(a) <= 89999
-    agg = _dd3(lambda: {"n": 0, "mden": 0, "mamt": 0.0, "cn": 0, "cden": 0, "camt": 0.0, "ccodes": _dd3(int),
-                        "lab": 0, "lmn": 0, "lmamt": 0.0, "labcodes": _dd3(lambda: [0, 0.0]), "name": None,
+    agg = _dd3(lambda: {"n": 0, "net": 0.0, "mden": 0, "mamt": 0.0, "cn": 0, "cnet": 0.0, "cden": 0, "camt": 0.0, "ccodes": _dd3(int),
+                        "lab": 0, "labnet": 0.0, "lmn": 0, "lmamt": 0.0, "labcodes": _dd3(lambda: [0, 0.0]), "name": None,
                         "pay": _dd3(float), "uamt": 0.0, "udx": _dd3(int),
                         "cpay": _dd3(float), "cprior": 0})
     for r in rows:
@@ -719,14 +693,14 @@ def _compute(db: Session, today: date) -> dict:  # today can be set in the past 
             continue
         x = agg[(r.facility_id, r.clin)]
         act = (r.act or "").strip()
-        x["n"] += r.n; x["mden"] += r.mden; x["mamt"] += float(r.mamt or 0); x["name"] = x["name"] or r.clin_name
+        x["n"] += r.n; x["net"] += float(r.net or 0); x["mden"] += r.mden; x["mamt"] += float(r.mamt or 0); x["name"] = x["name"] or r.clin_name
         x["pay"][r.rec] += float(r.mamt or 0)
         if act in CONSULT:
-            x["cn"] += r.n
+            x["cn"] += r.n; x["cnet"] += float(r.net or 0)
             # consultation-rule denials only (price/visit rules, contract/referral, medical necessity) — not
             # approval, co-pay, eligibility or coding denials
         if is_lab(act):
-            x["lab"] += r.n; x["lmn"] += r.mden; x["lmamt"] += float(r.mamt or 0)
+            x["lab"] += r.n; x["labnet"] += float(r.net or 0); x["lmn"] += r.mden; x["lmamt"] += float(r.mamt or 0)
             if r.mden:
                 x["labcodes"][(act, r.act_desc or "")][0] += r.mden
                 x["labcodes"][(act, r.act_desc or "")][1] += float(r.mamt or 0)
@@ -759,21 +733,24 @@ def _compute(db: Session, today: date) -> dict:  # today can be set in the past 
             x = agg[(fid, clin)]
             peers = [agg[(fid, p)] for p in clins if p != clin]
             # a) MNEC denial rate
-            pn, pd = sum(p["n"] for p in peers), sum(p["mden"] for p in peers)
-            if x["n"] >= 200 and pn >= 200 and x["mamt"] >= 1000:
-                rate, prate = x["mden"] / x["n"], pd / pn
+            pcnt = sum(p["n"] for p in peers)
+            pn, pd = sum(p["net"] for p in peers), sum(p["mamt"] for p in peers)
+            if x["n"] >= 200 and pcnt >= 200 and x["mamt"] >= 1000 and x["net"] > 0.01 and pn > 0.01:
+                rate, prate = x["mamt"] / x["net"], pd / pn      # MNEC denied AED / remitted AED
                 if rate >= prate + 0.10 and rate >= 1.5 * prate:
                     found["clinician_rate"].append((x["mamt"], fid, clin, sp, {
-                        "lines": x["n"], "denied": x["mden"], "rate_pct": round(100 * rate),
+                        "lines": x["n"], "denied": x["mden"], "remitted": round(x["net"], 2), "rate_pct": round(100 * rate),
                         "peers_rate_pct": round(100 * prate), "peers": len(peers), "amount": round(x["mamt"], 2)}))
             # b) consultation rules (consultation-code denials, any code)
-            pcn, pcd = sum(p["cn"] for p in peers), sum(p["cden"] for p in peers)
-            if x["cn"] >= 30 and x["cden"] >= 10 and pcn >= 30 and x["camt"] >= 300:
-                rate, prate = x["cden"] / x["cn"], pcd / pcn
+            pcn = sum(p["cn"] for p in peers)
+            pcnet, pcamt = sum(p["cnet"] for p in peers), sum(p["camt"] for p in peers)
+            if x["cn"] >= 30 and x["cden"] >= 10 and pcn >= 30 and x["camt"] >= 300 and x["cnet"] > 0.01 and pcnet > 0.01:
+                rate, prate = min(1.0, x["camt"] / x["cnet"]), pcamt / pcnet   # denied AED / remitted AED
                 if rate >= prate + 0.15 and rate >= 2 * prate:
                     codes = sorted(x["ccodes"].items(), key=lambda kv: -kv[1])[:3]
                     found["clinician_consult"].append((x["camt"], fid, clin, sp, {
-                        "lines": x["cn"], "denied": x["cden"], "rate_pct": round(100 * rate), "peers_rate_pct": round(100 * prate),
+                        "lines": x["cn"], "denied": x["cden"], "remitted": round(x["cnet"], 2),
+                        "rate_pct": round(100 * rate), "peers_rate_pct": round(100 * prate),
                         "peers": len(peers), "amount": round(x["camt"], 2),
                         "codes": [{"code": k, "lines": v, "description": _dd_desc(k)} for k, v in codes]}))
             # c) lab tests per visit
@@ -782,12 +759,13 @@ def _compute(db: Session, today: date) -> dict:  # today can be set in the past 
             plab = sum(p["lab"] for p in peers)
             if v >= 50 and pv >= 50 and x["lab"] >= 50:
                 tpv, ptpv = x["lab"] / v, plab / pv
-                mn_rate = x["lmn"] / x["lab"]
+                mn_rate = x["lmamt"] / x["labnet"] if x["labnet"] > 0.01 else 0   # MNEC denied AED / remitted lab AED
                 if tpv >= 1.5 * ptpv and tpv >= ptpv + 0.5 and mn_rate >= 0.15 and x["lmamt"] >= 500:
                     top_cpt = sorted(x["labcodes"].items(), key=lambda kv: -kv[1][1])[:3]
                     found["clinician_tests"].append((x["lmamt"], fid, clin, sp, {
                         "visits": v, "tests": x["lab"], "tests_per_visit": round(tpv, 1), "peers_tests_per_visit": round(ptpv, 1),
                         "peers": len(peers), "mnec_denied": x["lmn"], "mnec_rate_pct": round(100 * mn_rate),
+                        "lab_remitted": round(x["labnet"], 2),
                         "amount": round(x["lmamt"], 2),
                         "top_cpt": [{"code": k[0], "description": k[1], "denied": d_[0], "amount": round(d_[1], 2)}
                                     for k, d_ in top_cpt]}))
@@ -810,29 +788,30 @@ def _compute(db: Session, today: date) -> dict:  # today can be set in the past 
             sp = sp.split(" - ")[-1].strip() or sp
             who = f"{nm.title() + ' ' if nm else ''}({clin}, {sp})"
             if kind == "clinician_rate":
-                title = f"{who}: {d['rate_pct']}% of lines denied as not medically necessary vs {d['peers_rate_pct']}% for other {sp} clinicians"
-                detail = (f"{d['denied']:,} of {d['lines']:,} lines denied with MNEC codes, AED {d['amount']:,.0f}, compared with "
-                          f"{d['peers']} other clinicians of the same specialty at this facility (new denials, 90 days).")
+                title = f"{who}: {d['rate_pct']}% of remitted AED denied as not medically necessary vs {d['peers_rate_pct']}% for other {sp} clinicians"
+                detail = (f"AED {d['amount']:,.0f} of AED {d['remitted']:,.0f} remitted denied with MNEC codes after resubmissions, compared with "
+                          f"{d['peers']} other clinicians of the same specialty at this facility (claims treated in the last 12 months).")
             elif kind == "clinician_consult":
                 cs = ", ".join(f"{c['code']} ({c['lines']})" for c in d["codes"])
-                title = f"{who}: consultation lines denied {d['rate_pct']}% vs {d['peers_rate_pct']}% for other {sp} clinicians"
-                detail = (f"{d['denied']:,} of {d['lines']:,} consultation lines denied (AED {d['amount']:,.0f}); "
-                          f"main codes {cs}. Compared with {d['peers']} same-specialty clinicians (new denials, 90 days).")
+                title = f"{who}: consultations {d['rate_pct']}% of remitted AED denied vs {d['peers_rate_pct']}% for other {sp} clinicians"
+                detail = (f"AED {d['amount']:,.0f} of AED {d['remitted']:,.0f} remitted on consultation lines denied under visit rules "
+                          f"({d['denied']:,} lines); main codes {cs}. Compared with {d['peers']} same-specialty clinicians "
+                          f"(claims treated in the last 12 months, denied after resubmissions).")
             elif kind == "clinician_tests":
                 tc = d["top_cpt"][0] if d["top_cpt"] else None
                 title = (f"{who}: {d['tests_per_visit']} lab tests per visit vs {d['peers_tests_per_visit']} for other {sp} clinicians, "
-                         f"{d['mnec_rate_pct']}% denied as not medically necessary")
+                         f"{d['mnec_rate_pct']}% of lab AED denied as not medically necessary")
                 detail = (f"{d['tests']:,} lab tests over {d['visits']:,} visits; {d['mnec_denied']:,} denied with MNEC codes "
                           f"(AED {d['amount']:,.0f})."
                           + (f" Most denied test: {tc['code']} {tc['description']} — {tc['denied']} lines, AED {tc['amount']:,.0f}."
                              if tc else "")
-                          + f" Compared with {d['peers']} same-specialty clinicians (new denials, 90 days).")
+                          + f" Compared with {d['peers']} same-specialty clinicians (claims treated in the last 12 months, denied after resubmissions).")
             else:
                 title = (f"{who}: {d['share_pct']}% of visits coded with an unspecified principal diagnosis vs "
                          f"{d['peers_share_pct']}% for other {sp} clinicians")
                 detail = (f"{d['unspecified']:,} of {d['visits']:,} visits (R-codes or '.9' unspecified codes, e.g. "
                           f"{', '.join(d['top_dx'])}); AED {d['amount']:,.0f} denied with MNEC / CODE codes on those visits "
-                          f"(new denials, 90 days).")
+                          f"(claims treated in the last 12 months, denied after resubmissions).")
             add(fid, kind, "medium", title, detail, "/denial-trends", round(amt), None)
             alerts[-1].update(clinician=clin, clinician_name=nm, specialty=sp, stats=d,
                               facts=facts_for(fid, clin, agg[(fid, clin)]["pay"]),
@@ -1189,13 +1168,52 @@ def alert_lines_xlsx(
                              headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
 
+_CL_L_SQL = """
+        CREATE TEMP TABLE _cl_l AS
+        WITH o AS (
+          SELECT o.lid, o.facility_id, o.claim_id, o.enc0::date enc, o.denied cden,
+                 upper(coalesce(nullif(cl.receiver_id, ''), cl.payer_id)) rec, cl.clinician_id cclin,
+                 cl.clinician_name, coalesce(cl.member_id, '') member_id
+          FROM claim_outcome(current_date) o JOIN claims cl ON cl.id = o.lid
+          WHERE o.remitted AND o.enc0 >= :d0 AND o.enc0 < :d1 AND o.facility_id = ANY(:ids)),
+        fs AS (SELECT DISTINCT ON (x.facility_id, x.claim_id) x.facility_id, x.claim_id, x.id
+               FROM claims x JOIN o USING (facility_id, claim_id) WHERE x.resubmission_key IN ('', 'correction')
+               ORDER BY x.facility_id, x.claim_id, (x.resubmission_key = 'correction') DESC,
+                        x.submission_date DESC NULLS LAST, x.id DESC),
+        ra AS (SELECT r.id, r.facility_id, r.claim_id, r.remittance_date, r.tpa_comments FROM remittances r JOIN o USING (facility_id, claim_id)),
+        g AS (SELECT ra.facility_id, ra.claim_id, ad.activity_id, max(ad.activity_code) ract,
+                     max(coalesce(ad.net, ad.gross, 0)) rnet, sum(coalesce(ad.paid_amount, 0)) paid,
+                     (array_agg(nullif(ad.denial_code, '') ORDER BY ra.remittance_date DESC, ra.id DESC)
+                        FILTER (WHERE nullif(ad.denial_code, '') IS NOT NULL))[1] code,
+                     (array_agg(coalesce(ad.denial_description, '') ORDER BY ra.remittance_date DESC, ra.id DESC)
+                        FILTER (WHERE nullif(ad.denial_code, '') IS NOT NULL))[1] reason,
+                     max(ra.remittance_date)::date last_ra,
+                     (array_agg(ra.tpa_comments ORDER BY ra.remittance_date DESC, ra.id DESC))[1] remark
+              FROM ra JOIN remittance_activity_details ad ON ad.remittance_id_fk = ra.id GROUP BY 1, 2, 3),
+        l0 AS (
+          SELECT o.facility_id, o.claim_id, coalesce(fs.id, o.lid) cpk, o.enc, o.member_id, o.rec, o.cden,
+                 coalesce(nullif(a.clinician_id, ''), o.cclin) clin, o.clinician_name clin_name,
+                 coalesce(a.activity_code, g.ract) act, a.activity_description act_desc,
+                 coalesce(a.net, g.rnet, 0) net, g.code, g.reason, g.last_ra, g.remark,
+                 CASE WHEN g.code IS NOT NULL THEN greatest(coalesce(a.net, g.rnet, 0) - g.paid, 0) ELSE 0 END un
+          FROM o JOIN g ON g.facility_id = o.facility_id AND g.claim_id = o.claim_id
+          LEFT JOIN fs ON fs.facility_id = o.facility_id AND fs.claim_id = o.claim_id
+          LEFT JOIN claim_activities a ON a.claim_id_fk = coalesce(fs.id, o.lid) AND a.activity_id = g.activity_id),
+        l1 AS (SELECT *, sum(un) OVER w tot, count(code) OVER w ncoded FROM l0 WINDOW w AS (PARTITION BY facility_id, claim_id))
+        SELECT facility_id, claim_id, cpk, enc, member_id, rec, clin, clin_name, act, act_desc, net::float8 net, reason, last_ra, remark,
+               d.den::float8 den, CASE WHEN d.den > 0.01 THEN upper(code) END code
+        FROM l1, LATERAL (SELECT CASE WHEN cden <= 0.01 OR code IS NULL THEN 0
+                                      WHEN tot > 0.01 THEN un * cden / tot ELSE cden / ncoded END den) d
+"""
+
+
 # ---- clinician panel: the lines behind one clinician alert -----------------------------------------
 _KIND_FILTER = {
-    "clinician_pattern": "ad.denial_code ILIKE 'MNEC%'",
-    "clinician_rate": "ad.denial_code ILIKE 'MNEC%'",
-    "clinician_tests": "ad.denial_code ILIKE 'MNEC%' AND ad.activity_code ~ '^8[0-9]{4}$'",
-    "clinician_consult": "ad.denial_code ~* '^(PRCE|CLAI|MNEC)' AND ad.activity_code = ANY(:cc)",
-    "clinician_unspec": "(ad.denial_code ILIKE 'MNEC%' OR ad.denial_code ILIKE 'CODE%') "
+    "clinician_pattern": "l.code ILIKE 'MNEC%'",
+    "clinician_rate": "l.code ILIKE 'MNEC%'",
+    "clinician_tests": "l.code ILIKE 'MNEC%' AND l.act ~ '^8[0-9]{4}$'",
+    "clinician_consult": "l.code ~* '^(PRCE|CLAI|MNEC)' AND l.act = ANY(:cc)",
+    "clinician_unspec": "(l.code ILIKE 'MNEC%' OR l.code ILIKE 'CODE%') "
                         "AND (dx.diagnosis_code ~ '^R' OR dx.diagnosis_code ~ '\\.9$' OR dx.diagnosis_code ~ '^[A-Z][0-9]{2}\\.?9$')",
 }
 _CONS = ["9", "10", "11", "12", "13", "14", "9.01", "9.02", "10.01", "10.02", "11.01", "11.02", "22", "23", "24", "25"]
@@ -1205,36 +1223,29 @@ def _clinician_lines(db, facility_id: int, clinician: str, kind: str):
     if kind not in _KIND_FILTER:
         raise HTTPException(400, "Unknown alert type")
     # gap: tests -> days since the same test for the member; consultations -> days since the member's last visit
-    gap = ("""(SELECT cl.encounter_start::date - max(p.encounter_start::date) FROM claims p JOIN claim_activities pa
-                 ON pa.claim_id_fk = p.id WHERE p.facility_id = cl.facility_id AND p.member_id = cl.member_id
-                 AND p.resubmission_key = '' AND pa.activity_code = ad.activity_code
-                 AND p.encounter_start::date < cl.encounter_start::date AND p.encounter_start::date >= cl.encounter_start::date - 365)"""
+    gap = ("""(SELECT l.enc - max(p.encounter_start::date) FROM claims p JOIN claim_activities pa
+                 ON pa.claim_id_fk = p.id WHERE p.facility_id = l.facility_id AND p.member_id = l.member_id
+                 AND p.resubmission_key = '' AND pa.activity_code = l.act
+                 AND p.encounter_start::date < l.enc AND p.encounter_start::date >= l.enc - 365)"""
            if kind == "clinician_tests" else
-           """(SELECT cl.encounter_start::date - max(p.encounter_start::date) FROM claims p WHERE p.facility_id = cl.facility_id
-                 AND p.member_id = cl.member_id AND p.resubmission_key = ''
-                 AND p.encounter_start::date < cl.encounter_start::date AND p.encounter_start::date >= cl.encounter_start::date - 365)"""
+           """(SELECT l.enc - max(p.encounter_start::date) FROM claims p WHERE p.facility_id = l.facility_id
+                 AND p.member_id = l.member_id AND p.resubmission_key = ''
+                 AND p.encounter_start::date < l.enc AND p.encounter_start::date >= l.enc - 365)"""
            if kind == "clinician_consult" else "NULL::int")
+    from ..services import claim_cycle as _cc_mod
+    _cc_mod.ensure(db)
+    today = date.today()
+    db.execute(text("DROP TABLE IF EXISTS _cl_l"))
+    db.execute(text(_CL_L_SQL), {"d0": _month_start(today, 11), "d1": today + timedelta(days=1), "ids": [facility_id]})
     rows = db.execute(text(f"""
-        WITH r AS (
-          SELECT r.id, r.facility_id, r.claim_id, r.remittance_date, r.tpa_comments FROM remittances r
-          WHERE r.remittance_date >= current_date - 90 AND r.facility_id = :f
-            AND NOT EXISTS (SELECT 1 FROM claims x WHERE x.facility_id = r.facility_id AND x.claim_id = r.claim_id
-                            AND x.resubmission_key <> '' AND x.submission_date::date < r.remittance_date::date))
-        SELECT cl.claim_id, cl.encounter_start::date enc, r.remittance_date::date ra, ad.activity_code act,
-               a.activity_description act_desc, dx.diagnosis_code dx,
-               upper(coalesce(nullif(cl.receiver_id, ''), cl.payer_id)) payer, ad.denial_code code,
-               greatest(coalesce(ad.net, 0) - coalesce(ad.paid_amount, 0), 0) amt, r.tpa_comments remark, {gap} gap,
-               coalesce(ad.denial_description, '') reason
-        FROM r JOIN remittance_activity_details ad ON ad.remittance_id_fk = r.id
-        JOIN LATERAL (SELECT * FROM claims x WHERE x.facility_id = r.facility_id AND x.claim_id = r.claim_id
-                      AND x.resubmission_key = '' ORDER BY x.id LIMIT 1) cl ON true
-        LEFT JOIN claim_activities a ON a.claim_id_fk = cl.id AND a.activity_id = ad.activity_id
-        LEFT JOIN LATERAL (SELECT d.diagnosis_code FROM claim_diagnoses d WHERE d.claim_id_fk = cl.id
+        SELECT l.claim_id, l.enc, l.last_ra ra, l.act, l.act_desc, dx.diagnosis_code dx, l.rec payer, l.code,
+               l.den amt, l.remark, {gap} gap, coalesce(l.reason, '') reason
+        FROM _cl_l l
+        LEFT JOIN LATERAL (SELECT d.diagnosis_code FROM claim_diagnoses d WHERE d.claim_id_fk = l.cpk
                            ORDER BY (d.diagnosis_type ILIKE ANY (ARRAY['principal','primary'])) DESC, d.sequence_no NULLS LAST LIMIT 1) dx ON true
-        WHERE coalesce(nullif(a.clinician_id, ''), cl.clinician_id) = :c
-          AND coalesce(ad.net, 0) - coalesce(ad.paid_amount, 0) > 0.01 AND {_KIND_FILTER[kind]}
-        ORDER BY amt DESC, r.remittance_date DESC
-    """), {"f": facility_id, "c": clinician, "cc": _CONS}).all()
+        WHERE l.clin = :c AND l.den > 0.01 AND {_KIND_FILTER[kind]}
+        ORDER BY amt DESC, l.last_ra DESC NULLS LAST
+    """), {"c": clinician, "cc": _CONS}).all()
     if kind == "clinician_consult":   # same visit-rule filter as the alert itself
         from ..services.denial_category import classify
         rows = [x for x in rows if classify(x.reason or x.remark or "", x.act or "", "Consultation visit rules",
@@ -1249,7 +1260,7 @@ def _clin_scope(user, facility_id):
 @router.get("/clinician-lines")
 def clinician_lines(facility_id: int, clinician: str, kind: str,
                     db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    """Denied lines behind a clinician alert (new denials, last 90 days), grouped and listed."""
+    """Denied lines behind a clinician alert (claims treated in the last 12 months, denied after resubmissions)."""
     _clin_scope(user, facility_id)
     rows = _clinician_lines(db, facility_id, clinician, kind)
     from collections import defaultdict
@@ -1285,7 +1296,7 @@ def clinician_lines_xlsx(facility_id: int, clinician: str, kind: str,
     rows = _clinician_lines(db, facility_id, clinician, kind)
     wb = Workbook(); ws = wb.active; ws.title = "Denied lines"
     gap_h = {"clinician_tests": "Days since same test", "clinician_consult": "Days since last visit"}.get(kind, "")
-    hdr = ["Claim ID", "Encounter", "RA date", "Service", "Description", "Principal Dx", "Payer", "Denial code",
+    hdr = ["Claim ID", "Encounter", "Latest RA", "Service", "Description", "Principal Dx", "Payer", "Denial code",
            "Denied AED", "TPA remark"] + ([gap_h] if gap_h else [])
     ws.append(hdr)
     for c in ws[1]:

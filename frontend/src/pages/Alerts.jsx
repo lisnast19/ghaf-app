@@ -113,7 +113,7 @@ function ClinicianPanel({ a, onClose }) {
           <div>
             <p className="gh-eyebrow">{TYPES[a.type]} · {a.facility_name}</p>
             <h2 className="font-display text-lg font-semibold text-ink">{a.clinician_name || a.clinician} <span className="text-sm font-normal text-slate-500">{a.clinician}</span></h2>
-            <p className="text-xs text-slate-500">Denied lines behind this alert · new denials, last 90 days</p>
+            <p className="text-xs text-slate-500">Denied lines behind this alert · claims treated in the last 12 months, denied after resubmissions (AED)</p>
           </div>
           <div className="flex gap-1.5">
             <button className="gh-btn-secondary gh-btn-sm" disabled={busy || !d} onClick={excel}>{busy ? "Preparing…" : "Excel"}</button>

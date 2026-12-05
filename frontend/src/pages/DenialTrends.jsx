@@ -11,17 +11,20 @@ import DenialDrill from "./DenialDrill";
 import { useAuth } from "../context/AuthContext";
 import { readFacility, saveFacility } from "../utils/facility";
 import useFacilityDefault from "../hooks/useFacilityDefault";
+import { presets, readRange, saveRange } from "../utils/period";
 
 const TrendChart = lazy(() =>
-  import("recharts").then(({ BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer }) => ({
+  import("recharts").then(({ ComposedChart, Bar, Line, XAxis, YAxis, Tooltip, ResponsiveContainer }) => ({
     default: ({ data }) => (
-      <ResponsiveContainer width="100%" height={180}>
-        <BarChart data={data} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
+      <ResponsiveContainer width="100%" height={200}>
+        <ComposedChart data={data} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
           <XAxis dataKey="month" tick={{ fontSize: 11 }} />
-          <YAxis tick={{ fontSize: 11 }} width={48} />
-          <Tooltip formatter={(v, n) => [n === "amount" ? `AED ${fmt(v)}` : Number(v).toLocaleString(), n === "amount" ? "Denied amount" : "Denied lines"]} />
-          <Bar dataKey="lines" fill="#0f766e" radius={[3, 3, 0, 0]} />
-        </BarChart>
+          <YAxis yAxisId="a" tick={{ fontSize: 11 }} width={56} />
+          <YAxis yAxisId="r" orientation="right" tick={{ fontSize: 11 }} width={40} unit="%" />
+          <Tooltip formatter={(v, n) => n === "denial_rate_pct" ? [`${v}%`, "Denial % of remitted"] : [`AED ${fmt(v)}`, "Denied amount"]} />
+          <Bar yAxisId="a" dataKey="amount" fill="#0f766e" radius={[3, 3, 0, 0]} />
+          <Line yAxisId="r" dataKey="denial_rate_pct" stroke="#b3412e" strokeWidth={2} dot={{ r: 3 }} connectNulls />
+        </ComposedChart>
       </ResponsiveContainer>
     ),
   }))
@@ -145,14 +148,16 @@ export default function DenialTrends() {
   const [facilityId, setFacilityId] = useState(() => (isAdmin ? (params.get("facility_id") ?? readFacility("")) : String(user?.facility_id || "")));
   const isSuperAdmin = useFacilityDefault(facilities, facilityId, setFacilityId);
   const [payer, setPayer] = useState(() => params.get("payer") || "");
-  const [months, setMonths] = useState(6);
-  const [month, setMonth] = useState(() => params.get("month") || "");
+  // same treatment-date period as the Dashboard and Facility alerts (shared, default Last 12 months)
+  const [range, setRange] = useState(() => { const r = readRange(); return { from: r.from, to: r.to }; });
+  useEffect(() => { if (range.from && range.to && range.from <= range.to) saveRange(range); }, [range]);
+  const [month, setMonth] = useState(() => params.get("month") || "");   // "" = whole period
   const [exporting, setExporting] = useState(false);
   const [drill, setDrill] = useState(null);
-  const [stage, setStage] = useState("all");
+  const stage = "all";
   const [view, setView] = useState("trends");
   const exportXlsx = async () => {
-    const q = new URLSearchParams({ months: String(months), stage });
+    const q = new URLSearchParams({ date_from: range.from, date_to: range.to });
     if (facilityId) q.set("facility_id", facilityId);
     if (payer) q.set("payer", payer);
     setExporting(true);
@@ -180,7 +185,7 @@ export default function DenialTrends() {
   }, [isAdmin]);
 
   useEffect(() => {
-    const params = { months, stage };
+    const params = { date_from: range.from, date_to: range.to };
     if (facilityId) params.facility_id = facilityId;
     if (payer) params.payer = payer;
     setLoading(true); setError("");
@@ -193,30 +198,44 @@ export default function DenialTrends() {
         const ms = m.data.months || [];
         // default to the last complete month
         const complete = ms.filter(x => x !== m.data.partial_month);
-        setMonth(prev => (ms.includes(prev) ? prev : complete[complete.length - 1] || ms[ms.length - 1] || ""));
+        setMonth(prev => (prev === "" || ms.includes(prev) ? prev : ""));
       })
       .catch(e => setError(e?.response?.data?.detail || "Could not load denial trends"))
       .finally(() => setLoading(false));
-  }, [facilityId, payer, months, stage]);
+  }, [facilityId, payer, range.from, range.to]);
 
   useEffect(() => {
-    const params = { months, stage };
+    const params = { date_from: range.from, date_to: range.to };
     if (facilityId) params.facility_id = facilityId;
     if (payer) params.payer = payer;
     setCats(null);
     apiClient.get("/denial-trends/categories", { params, timeout: 300000 })
       .then(r => setCats(r.data)).catch(() => setCats(null));
-  }, [facilityId, payer, months, stage]);
+  }, [facilityId, payer, range.from, range.to]);
 
   const payerOptions = monthly?.payers || [];
   const [attnFirst, setAttnFirst] = useState(true);
   const rows = useMemo(() => {
-    const rs = (monthly?.rows || []).filter(r => r.month === month);
-    if (attnFirst) rs.sort((a, b) => (b.attention - a.attention) || (b.lines - a.lines));
+    // whole period: add each payer x code up over the months
+    let rs = (monthly?.rows || []).filter(r => !month || r.month === month);
+    if (!month) {
+      const g = {};
+      for (const r of rs) {
+        const k = `${r.payer}|${r.denial_code}`;
+        g[k] = g[k] ? { ...g[k], amount: g[k].amount + r.amount, lines: g[k].lines + r.lines, claims: g[k].claims + r.claims, attention: g[k].attention || r.attention }
+                    : { ...r, change_amount: null, change_pct: null, vs_usual_pct: null };
+      }
+      rs = Object.values(g);
+    }
+    rs.sort((a, b) => (attnFirst ? (b.attention - a.attention) : 0) || (b.amount - a.amount));
     return rs.slice(0, 40);
   }, [monthly, month, attnFirst]);
-  const attnCount = (monthly?.rows || []).filter(r => r.month === month && r.attention).length;
-  const isPartial = monthly?.partial_month === month;
+  const attnCount = rows.filter(r => r.attention).length;
+  const isPartial = false;
+  const tot = month ? monthly?.totals?.find(t => t.month === month) : (monthly?.period && {
+    denial_rate_pct: monthly.period.denial_rate_pct, rate_denied: monthly.period.denied, remitted: monthly.period.remitted,
+    amount: monthly.totals.reduce((a, t) => a + t.amount, 0), lines: monthly.totals.reduce((a, t) => a + t.lines, 0) });
+  const when = month ? monthLabel(month) : "whole period";
   const codes = useMemo(
     () => (coverage?.codes || []).filter(c => !gapsOnly || c.coverage === "none"),
     [coverage, gapsOnly]
@@ -230,8 +249,8 @@ export default function DenialTrends() {
           <p className="gh-eyebrow">Denial intelligence</p>
           <h1 className="gh-h1">Denial trends</h1>
           <p className="mt-1 text-sm text-slate-600">
-            Top denial codes per payer by <b>RA month</b> (the month the remittance advice arrived, not the
-            treatment month), and which ones the Claim Scrubber already catches before submission.
+            Top denial codes per payer by <b>treatment month</b>, for the same period as the Dashboard, so the
+            denied amount and denial % match it. Also shows which codes the Claim Scrubber already catches.
           </p>
         </div>
         <button className="gh-btn-secondary text-sm" disabled={exporting} onClick={exportXlsx}>
@@ -241,21 +260,14 @@ export default function DenialTrends() {
 
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200">
         <div className="flex gap-1">
-          {[["trends", "Denial trends (new denials)"], ["outcomes", "Resubmission outcomes"]].map(([k, l]) => (
+          {[["trends", "Denial trends"], ["outcomes", "Resubmission outcomes"]].map(([k, l]) => (
             <button key={k} onClick={() => setView(k)}
               className={`-mb-px border-b-2 px-4 py-2 text-sm font-medium ${view === k ? "border-ghaf-600 text-ghaf-700" : "border-transparent text-slate-500 hover:text-slate-700"}`}>{l}</button>
           ))}
         </div>
-        {view === "trends" && (
-          <div className="flex items-center gap-1 pb-1 text-xs">
-            {Object.entries(STAGE_LABEL).map(([k, l]) => (
-              <button key={k} onClick={() => setStage(k)} className={`gh-chip ${stage === k ? "gh-chip-brand" : "gh-chip-neutral"}`}>{l}</button>
-            ))}
-          </div>
-        )}
       </div>
-      {view === "trends" && stage === "new" && (
-        <p className="-mt-3 text-xs text-slate-500">Counting lines denied on the claim's <b>first</b> remittance only — the current denial pattern. Denials of resubmitted claims are on the Resubmission outcomes tab.</p>
+      {view === "trends" && (
+        <p className="-mt-3 text-xs text-slate-500">Denied = still denied after resubmissions (Final Rejection + Resub Rejected), the Dashboard's figure. Denial % = denied AED ÷ remitted AED. Recent treatment months are still being answered, so they look lower.</p>
       )}
 
       <section className="gh-section">
@@ -278,20 +290,25 @@ export default function DenialTrends() {
               {payerOptions.map(p => <option key={p.payer} value={p.payer}>{p.payer}{p.name ? ` — ${p.name}` : ""}</option>)}
             </select>
           </label>
-          <label className="w-32">
-            <span className="gh-label mb-1 block">Window</span>
-            <select className="gh-input w-full" value={months} onChange={e => setMonths(Number(e.target.value))}>
-              {[3, 6, 12].map(n => <option key={n} value={n}>{n} months</option>)}
-            </select>
-          </label>
-          <label className="w-40">
-            <span className="gh-label mb-1 block">RA month</span>
+          <label className="w-44">
+            <span className="gh-label mb-1 block">Treatment month</span>
             <select className="gh-input w-full" value={month} onChange={e => setMonth(e.target.value)}>
+              <option value="">Whole period</option>
               {(monthly?.months || []).map(m => (
                 <option key={m} value={m}>{monthLabel(m)}{m === monthly?.partial_month ? " (so far)" : ""}</option>
               ))}
             </select>
           </label>
+        </div>
+        <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">
+          <span className="gh-label">Period (treatment date, same as Dashboard)</span>
+          {presets().map(p => (
+            <button key={p.label} onClick={() => setRange({ from: p.from, to: p.to })}
+              className={`gh-chip ${range.from === p.from && range.to === p.to ? "gh-chip-brand" : "gh-chip-neutral"}`}>{p.label}</button>
+          ))}
+          <input type="date" className="gh-input py-1 text-xs" value={range.from} onChange={e => setRange(r => ({ ...r, from: e.target.value }))} />
+          <span>–</span>
+          <input type="date" className="gh-input py-1 text-xs" value={range.to} onChange={e => setRange(r => ({ ...r, to: e.target.value }))} />
         </div>
         {loading && <p className="mt-3 text-sm text-slate-500">Loading… (first load of all facilities can take ~10 s)</p>}
         {error && <p className="mt-3 text-sm text-red-600">{error}</p>}
@@ -301,11 +318,11 @@ export default function DenialTrends() {
       {cats?.categories?.length > 0 && (
         <section className="gh-section">
           <p className="gh-eyebrow">By category · {cats.months[0] && monthLabel(cats.months[0])} – {cats.months.length && monthLabel(cats.months[cats.months.length - 1])}</p>
-          <p className="mt-1 text-xs text-slate-500">Category from the payer's own reason for each activity (not the denial code alone).</p>
+          <p className="mt-1 text-xs text-slate-500">Category from the payer's own reason for each activity (not the denial code alone). Shares and the monthly columns are denied AED.</p>
           <div className="mt-3 overflow-x-auto">
             <table className="gh-table w-full text-sm">
               <thead><tr>
-                <th className="text-left">Category</th><th className="text-right">Lines</th><th className="text-right">Share</th>
+                <th className="text-left">Category</th><th className="text-right">Lines</th><th className="text-right" title="Share of the denied amount">Share (AED)</th>
                 <th className="text-right">Denied (AED)</th>
                 {cats.months.map(m => <th key={m} className="text-right">{monthLabel(m)}</th>)}
                 <th className="text-left">Main denial codes</th>
@@ -318,7 +335,7 @@ export default function DenialTrends() {
                     <td className="text-right">{c.share_pct}%</td>
                     <td className="text-right">{fmt(c.amount)}</td>
                     {c.by_month.map((n, i) => <td key={i} className="text-right text-slate-600">{fmt(n)}</td>)}
-                    <td className="font-mono text-xs text-slate-600">{c.top_codes.map(([k, n]) => `${k} (${n})`).join(", ")}</td>
+                    <td className="font-mono text-xs text-slate-600">{c.top_codes.map(([k, n]) => `${k} (AED ${fmt(n)})`).join(", ")}</td>
                   </tr>
                 ))}
               </tbody>
@@ -330,15 +347,17 @@ export default function DenialTrends() {
       {monthly && (
         <div className="grid gap-4 md:grid-cols-4">
           <div className="gh-card p-4">
-            <p className="gh-eyebrow">Denied lines · RA {monthLabel(month)}</p>
-            <p className="text-2xl font-semibold">{fmt(monthly.totals.find(t => t.month === month)?.lines)}</p>
+            <p className="gh-eyebrow">Denial % of remitted · {when}</p>
+            <p className="text-2xl font-semibold">{tot?.denial_rate_pct != null ? `${tot.denial_rate_pct}%` : "—"}</p>
+            <p className="text-xs text-slate-500">{tot?.remitted ? `AED ${fmt(tot.rate_denied)} of AED ${fmt(tot.remitted)} remitted` : ""}</p>
           </div>
           <div className="gh-card p-4">
-            <p className="gh-eyebrow">Denied amount · RA {monthLabel(month)}</p>
-            <p className="text-2xl font-semibold">AED {fmt(monthly.totals.find(t => t.month === month)?.amount)}</p>
+            <p className="gh-eyebrow">Denied AED by denial code · {when}</p>
+            <p className="text-2xl font-semibold">AED {fmt(tot?.amount)}</p>
+            <p className="text-xs text-slate-500">{fmt(tot?.lines)} lines (claims with a coded denied line)</p>
           </div>
           <div className="gh-card p-4">
-            <p className="gh-eyebrow">Lines with a scrubber rule</p>
+            <p className="gh-eyebrow">Denied AED with a scrubber rule</p>
             <p className="text-2xl font-semibold">{s ? `${s.covered_lines_pct}%` : "—"}</p>
           </div>
           <div className="gh-card p-4">
@@ -350,7 +369,7 @@ export default function DenialTrends() {
 
       {monthly?.totals?.length > 1 && (
         <section className="gh-card p-4">
-          <p className="gh-eyebrow mb-2">Denied lines per RA month</p>
+          <p className="gh-eyebrow mb-2">Denied amount and denial % of remitted per treatment month</p>
           <Suspense fallback={<div className="h-[180px]" />}>
             <TrendChart data={monthly.totals} />
           </Suspense>
@@ -360,8 +379,7 @@ export default function DenialTrends() {
       <section className="gh-card overflow-x-auto p-4">
         <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
           <p className="gh-eyebrow">
-            Top denial codes by payer · RA {monthLabel(month)} · {STAGE_LABEL[stage].toLowerCase()}
-            {isPartial ? " · compared with the same days of last month" : " · compared with the previous month"}
+            Top denial codes by payer · {when}{month ? " · compared with the previous treatment month" : ""}
           </p>
           <label className="flex items-center gap-2 text-xs text-slate-600">
             <input type="checkbox" checked={attnFirst} onChange={e => setAttnFirst(e.target.checked)} />
@@ -373,7 +391,7 @@ export default function DenialTrends() {
             <tr className="text-left text-xs uppercase text-slate-500">
               <th className="py-2 pr-3">Payer</th><th className="pr-3">Code</th><th className="pr-3">Description</th>
               <th className="pr-3 text-right">Lines</th><th className="pr-3 text-right">Claims</th>
-              <th className="pr-3 text-right">Denied AED</th><th className="pr-3">{isPartial ? "vs same days last month" : "vs prev month"}</th><th className="pr-3" title="Against the average of the 3 full months before (pro-rated for a part month)">vs usual</th><th>Scrubber</th>
+              <th className="pr-3 text-right">Denied AED</th><th className="pr-3" title="Change in denied AED">{isPartial ? "vs same days last month" : "vs prev month"}</th><th className="pr-3" title="Denied AED against the average of the 3 treatment months before">vs usual</th><th>Scrubber</th>
             </tr>
           </thead>
           <tbody>
@@ -385,10 +403,10 @@ export default function DenialTrends() {
                 <td className="pr-3 text-right">{fmt(r.lines)}</td>
                 <td className="pr-3 text-right">{fmt(r.claims)}</td>
                 <td className="pr-3 text-right">{fmt(r.amount)}</td>
-                <td className="whitespace-nowrap pr-3"><Trend pct={r.change_pct} diff={r.change_lines} /></td>
+                <td className="whitespace-nowrap pr-3"><Trend pct={r.change_pct} diff={r.change_amount} /></td>
                 <td className="whitespace-nowrap pr-3">{r.attention
-                  ? <span className="gh-chip gh-chip-denied" title={`Usual ≈ ${fmt(r.usual_lines)} lines`}>▲ {r.vs_usual_pct == null ? "new" : `${r.vs_usual_pct > 0 ? "+" : ""}${r.vs_usual_pct}%`}</span>
-                  : <span className="text-xs text-slate-500" title={r.usual_lines ? `Usual ≈ ${fmt(r.usual_lines)} lines` : ""}>{r.vs_usual_pct == null ? "—" : `${r.vs_usual_pct > 0 ? "+" : ""}${r.vs_usual_pct}%`}</span>}</td>
+                  ? <span className="gh-chip gh-chip-denied" title={`Usual ≈ AED ${fmt(r.usual_amount)}`}>▲ {r.vs_usual_pct == null ? "new" : `${r.vs_usual_pct > 0 ? "+" : ""}${r.vs_usual_pct}%`}</span>
+                  : <span className="text-xs text-slate-500" title={r.usual_amount ? `Usual ≈ AED ${fmt(r.usual_amount)}` : ""}>{r.vs_usual_pct == null ? "—" : `${r.vs_usual_pct > 0 ? "+" : ""}${r.vs_usual_pct}%`}</span>}</td>
                 <td>{r.has_rule ? <span className="gh-chip gh-chip-paid">rule</span> : <span className="gh-chip gh-chip-denied">gap</span>}</td>
               </tr>
             ))}
@@ -400,7 +418,7 @@ export default function DenialTrends() {
       <section className="gh-card overflow-x-auto p-4">
         <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
           <p className="gh-eyebrow">
-            Rule coverage · {months} months · trend {coverage?.trend_months?.filter(Boolean).map(monthLabel).join(" → ")}
+            Rule coverage · {range.from} to {range.to} · trend {coverage?.trend_months?.filter(Boolean).map(monthLabel).join(" → ")}
           </p>
           <label className="flex items-center gap-2 text-sm">
             <input type="checkbox" checked={gapsOnly} onChange={e => setGapsOnly(e.target.checked)} /> Rule gaps only
@@ -410,8 +428,8 @@ export default function DenialTrends() {
           <thead>
             <tr className="text-left text-xs uppercase text-slate-500">
               <th className="py-2 pr-3">Code</th><th className="pr-3">Description</th>
-              <th className="pr-3 text-right">Lines</th><th className="pr-3 text-right">Share</th>
-              <th className="pr-3 text-right">Denied AED</th><th className="pr-3">Trend</th>
+              <th className="pr-3 text-right">Lines</th><th className="pr-3 text-right" title="Share of the denied amount">Share (AED)</th>
+              <th className="pr-3 text-right">Denied AED</th><th className="pr-3" title="Change in denied AED, last two complete months">Trend</th>
               <th className="pr-3">Top payers</th><th className="pr-3">Coverage</th><th>Rules / playbook</th>
             </tr>
           </thead>
@@ -424,7 +442,7 @@ export default function DenialTrends() {
                 <td className="pr-3 text-right">{c.share_pct}%</td>
                 <td className="pr-3 text-right">{fmt(c.amount)}</td>
                 <td className="pr-3"><Trend pct={c.change_pct} /></td>
-                <td className="pr-3 text-xs">{c.top_payers.map(p => `${p.name || p.payer} (${fmt(p.lines)})`).join(", ")}</td>
+                <td className="pr-3 text-xs">{c.top_payers.map(p => `${p.name || p.payer} (AED ${fmt(p.amount)})`).join(", ")}</td>
                 <td className="pr-3"><Coverage c={c.coverage} /></td>
                 <td className="text-xs">
                   {c.rules.map((r, i) => <div key={i}><b>{r.source}:</b> {r.rule}</div>)}
@@ -438,7 +456,7 @@ export default function DenialTrends() {
         </table>
       </section>
       </>)}
-      {drill && <DenialDrill code={drill.code} payer={drill.payer} facilityId={facilityId} month={drill.month} stage={stage} onClose={() => setDrill(null)} />}
+      {drill && <DenialDrill code={drill.code} payer={drill.payer} facilityId={facilityId} month={drill.month} dateFrom={range.from} dateTo={range.to} onClose={() => setDrill(null)} />}
     </div>
   );
 }

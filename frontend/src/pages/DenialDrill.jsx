@@ -35,7 +35,7 @@ function Patterns({ rows }) {
       <h3 className="gh-label">Patterns: service × principal diagnosis</h3>
       <p className="mb-2 mt-0.5 text-xs text-slate-500">
         Which service is denied with which principal diagnosis. <b>Denial rate</b> = these denied lines ÷ all remitted
-        lines of the same service with the same principal diagnosis (same TPA, facility and RA period). A high rate on
+        lines of the same service with the same principal diagnosis (same TPA, facility and treatment period). A high rate on
         many lines is a payer rule worth adding to the scrubber.
       </p>
       <div className="overflow-x-auto">
@@ -68,7 +68,7 @@ function Patterns({ rows }) {
   );
 }
 
-export default function DenialDrill({ code, payer, facilityId, month, stage = "new", onClose }) {
+export default function DenialDrill({ code, payer, facilityId, month, dateFrom, dateTo, onClose }) {
   const [d, setD] = useState(null);
   const [err, setErr] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -76,7 +76,8 @@ export default function DenialDrill({ code, payer, facilityId, month, stage = "n
   if (payer) q.set("payer", payer);
   if (facilityId) q.set("facility_id", facilityId);
   if (month) q.set("month", month);
-  q.set("stage", stage);
+  if (dateFrom) q.set("date_from", dateFrom);
+  if (dateTo) q.set("date_to", dateTo);
 
   useEffect(() => {
     setD(null); setErr(null);
@@ -86,7 +87,7 @@ export default function DenialDrill({ code, payer, facilityId, month, stage = "n
     window.addEventListener("keydown", esc);
     return () => window.removeEventListener("keydown", esc);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [code, payer, facilityId, month]);
+  }, [code, payer, facilityId, month, dateFrom, dateTo]);
 
   const excel = async () => {
     setBusy(true);
@@ -104,7 +105,7 @@ export default function DenialDrill({ code, payer, facilityId, month, stage = "n
       <aside className="h-full w-full max-w-3xl overflow-y-auto bg-white p-6 shadow-xl" onClick={e => e.stopPropagation()}>
         <div className="flex items-start justify-between gap-3">
           <div>
-            <p className="gh-eyebrow">Why {code}? · {month ? `RA ${month}` : "window"}{payer ? ` · ${payer}` : ""}</p>
+            <p className="gh-eyebrow">Why {code}? · {month ? `treated ${month}` : "whole period"}{payer ? ` · ${payer}` : ""}</p>
             <h2 className="text-xl font-semibold text-ink">{d?.description || code}</h2>
           </div>
           <div className="flex gap-2">

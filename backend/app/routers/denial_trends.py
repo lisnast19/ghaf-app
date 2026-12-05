@@ -4,9 +4,9 @@ denial_trends.py — monthly denial trends per payer + scrubber rule coverage ("
 Complements the Denial Intelligence page (routers/calibration.py), which shows all-time top
 codes and rule precision for one facility. This router adds:
 
-  GET /api/denial-trends/monthly?facility_id&payer&months=6&top=15
+  GET /api/denial-trends/monthly?facility_id&payer&date_from&date_to&top=15  (treatment months, Dashboard period)
       Per month × payer × denial code: lines, claims, denied amount, change vs previous month.
-  GET /api/denial-trends/rule-coverage?facility_id&payer&months=6
+  GET /api/denial-trends/rule-coverage?facility_id&payer&date_from&date_to
       Per denial code: volume, denied amount, matching scrubber rules / presub queries /
       resub playbook entries — or "no rule" (a rule gap).
 
@@ -85,6 +85,24 @@ def _scope(user: User, facility_id: Optional[int]) -> Optional[int]:
     return resolve_facility(None, user, facility_id)
 
 
+def _period(date_from: Optional[date], date_to: Optional[date]):
+    """Treatment-date period, same as the Dashboard (default Last 12 months). Returns (d0, d1 exclusive)."""
+    import datetime as _dt
+    d1 = date_to or date.today()
+    d0 = date_from or _month_start(11)
+    return d0, d1 + _dt.timedelta(days=1)
+
+
+def _months_between(d0: date, d1x: date) -> list:
+    import datetime as _dt
+    last = d1x - _dt.timedelta(days=1)
+    out, y, m = [], d0.year, d0.month
+    while (y, m) <= (last.year, last.month):
+        out.append(f"{y:04d}-{m:02d}"); m += 1
+        if m > 12: m = 1; y += 1
+    return out
+
+
 def _month_start(months_back: int) -> date:
     t = date.today()
     y, m = t.year, t.month - months_back
@@ -121,39 +139,31 @@ LEFT JOIN claims c ON c.facility_id = r.facility_id AND c.claim_id = r.claim_id 
 WHERE r.remittance_date >= :since
   AND r.facility_id NOT IN (SELECT id FROM facilities WHERE facility_code = 'GHAF-001')
   AND d.denial_code IS NOT NULL AND d.denial_code <> ''
-  AND r.id IN (SELECT DISTINCT ON (x.facility_id, x.claim_id, x.ra_file_id, x.net_amount, x.paid_amount, x.denial_amount) x.id
-               FROM remittances x WHERE x.remittance_date >= :since
-               ORDER BY x.facility_id, x.claim_id, x.ra_file_id, x.net_amount, x.paid_amount, x.denial_amount, x.id DESC)
   {fac} {payer} {stage}
 GROUP BY 1, 2, 4
 """
 
-# Stage "all" = FINAL denied (same definition as the Dashboard / Claim Cycle): latest submission per claim; RA rows
-# de-duplicated on (facility, claim, RA file, net, paid, denied); claim denied = net - min(max(sum paid, 0), net) for
-# claims with an RA. Each claim's denied is spread over its service lines (line net minus that line's payments across
-# the de-duplicated RAs, coded with the line's latest denial code) and scaled to add up to the claim's denied.
-# Month = the claim's latest RA month. Stages "new"/"redenied" stay per-RA FIRST-PASS denials (labelled as such).
+# Stage "all" = FINAL denied, from the shared claim-cycle calculation (services/claim_cycle.py, claim_outcome), the
+# same figure as the Dashboard: denied = Final Rejection + Resub Rejected on the original/corrected net. Each claim's
+# denied is spread over its service lines (line net minus that line's payments across all RAs, coded with the line's
+# latest denial code) and scaled to add up to the claim's denied. Month = the claim's latest RA month.
+# (RAs are never de-duplicated on ra_file_id: the id is reused across a claim's RAs.)
 _FINAL_SQL = """
-WITH c AS (
-  SELECT DISTINCT ON (c.facility_id, c.claim_id) c.id, c.facility_id, c.claim_id, coalesce(c.net_amount, 0) net,
+WITH o AS (
+  SELECT o.lid cid, o.facility_id, o.claim_id, o.denied, o.last_ra, o.enc0,
          upper(coalesce(nullif(c.receiver_id, ''), nullif(c.payer_id, ''))) payer,
          coalesce(nullif(c.receiver_name, ''), c.payer_name) payer_name
-  FROM claims c
-  WHERE c.facility_id NOT IN (SELECT id FROM facilities WHERE facility_code = 'GHAF-001') {cfac} {cpayer}
-  ORDER BY c.facility_id, c.claim_id, c.submission_date DESC NULLS LAST, c.id DESC),
-ra AS (
-  SELECT DISTINCT ON (r.facility_id, r.claim_id, r.ra_file_id, r.net_amount, r.paid_amount, r.denial_amount)
-         r.id, r.facility_id, r.claim_id, coalesce(r.paid_amount, 0) paid, r.remittance_date
-  FROM remittances r JOIN c USING (facility_id, claim_id)
-  ORDER BY r.facility_id, r.claim_id, r.ra_file_id, r.net_amount, r.paid_amount, r.denial_amount, r.id DESC),
-cd AS (
-  SELECT c.id cid, c.facility_id, c.claim_id, c.payer, c.payer_name, max(ra.remittance_date) last_ra,
-         c.net - least(greatest(sum(ra.paid), 0), c.net) denied
-  FROM c JOIN ra USING (facility_id, claim_id) GROUP BY 1, 2, 3, 4, 5, c.net
-  HAVING c.net - least(greatest(sum(ra.paid), 0), c.net) > 0.01),
-cdw AS (SELECT * FROM cd WHERE last_ra >= :since {cut}),
+  FROM claim_outcome(current_date) o JOIN claims c ON c.id = o.lid
+  WHERE o.denied > 0.01
+    AND o.facility_id NOT IN (SELECT id FROM facilities WHERE facility_code = 'GHAF-001') {cfac} {cpayer}),
+cdw AS (SELECT * FROM o WHERE enc0 >= :d0 AND enc0 < :d1),
+ra AS (SELECT r.id, r.facility_id, r.claim_id, r.remittance_date, r.denial_description, r.tpa_comments FROM remittances r JOIN cdw USING (facility_id, claim_id)),
 ln AS (
   SELECT cdw.cid, ad.activity_id, max(coalesce(ad.net, ad.gross, 0)) net, sum(coalesce(ad.paid_amount, 0)) paid,
+         max(upper(coalesce(ad.activity_code, ''))) act,
+         (array_agg(coalesce(nullif(ad.denial_description, ''), nullif(ra.denial_description, ''), ra.tpa_comments, '')
+                    ORDER BY ra.remittance_date DESC, ra.id DESC)
+            FILTER (WHERE nullif(ad.denial_code, '') IS NOT NULL))[1] reason,
          (array_agg(nullif(ad.denial_code, '') ORDER BY ra.remittance_date DESC, ra.id DESC)
             FILTER (WHERE nullif(ad.denial_code, '') IS NOT NULL))[1] code,
          (array_agg(ad.denial_description ORDER BY ra.remittance_date DESC, ra.id DESC)
@@ -161,43 +171,73 @@ ln AS (
   FROM cdw JOIN ra USING (facility_id, claim_id)
   JOIN remittance_activity_details ad ON ad.remittance_id_fk = ra.id
   GROUP BY 1, 2),
-lu AS (SELECT cid, code, descr, greatest(net - paid, 0) un FROM ln WHERE code IS NOT NULL),
+lu AS (SELECT cid, code, descr, act, reason, greatest(net - paid, 0) un FROM ln WHERE code IS NOT NULL),
 s AS (SELECT cid, sum(un) tot, count(*) n FROM lu GROUP BY 1)
-SELECT to_char(cdw.last_ra, 'YYYY-MM') AS month, cdw.payer, max(cdw.payer_name) payer_name, lu.code,
+SELECT to_char(cdw.enc0, 'YYYY-MM') AS month, cdw.payer, max(cdw.payer_name) payer_name, lu.code, {extra}
        max(lu.descr) descr, count(*) lines, count(DISTINCT cdw.cid) claims,
        sum(CASE WHEN s.tot > 0.01 THEN lu.un * cdw.denied / s.tot ELSE cdw.denied / s.n END) amount
 FROM cdw JOIN lu USING (cid) JOIN s USING (cid)
-GROUP BY 1, 2, 4
+GROUP BY 1, 2, 4 {gextra}
 """
 
+# Denial rate per RA month = denied AMOUNT / remitted AMOUNT.
+#   new   first RA of each claim in that month: (RA net - paid) / RA net  (same as the Facility alerts' first-RA rate)
+#   all   claims whose latest RA is in that month: final denied / remitted net (shared calculation)
+_MONTH_RATE_SQL = {
+    "new": """
+WITH r AS (
+  SELECT DISTINCT ON (r.facility_id, r.claim_id) r.facility_id, r.claim_id, r.remittance_date d,
+         coalesce(r.net_amount, 0) net, coalesce(r.paid_amount, 0) paid
+  FROM remittances r
+  WHERE r.remittance_date >= :since AND r.net_amount > 0
+    AND r.facility_id NOT IN (SELECT id FROM facilities WHERE facility_code = 'GHAF-001') {fac}
+  ORDER BY r.facility_id, r.claim_id, r.remittance_date, r.id)
+SELECT to_char(d, 'YYYY-MM') AS month, sum(net) AS remitted, sum(greatest(net - paid, 0)) AS denied
+FROM r {payer} GROUP BY 1""",
+    "all": """
+SELECT to_char(o.enc0, 'YYYY-MM') AS month, sum(o.net) AS remitted, sum(o.denied) AS denied
+FROM claim_outcome(current_date) o JOIN claims c ON c.id = o.lid
+WHERE o.remitted AND o.enc0 >= :d0 AND o.enc0 < :d1
+  AND o.facility_id NOT IN (SELECT id FROM facilities WHERE facility_code = 'GHAF-001') {fac} {payer}
+GROUP BY 1"""}
 
-def _agg_sql(stage: str, fid, payer, cut: bool = False) -> str:
-    if stage == "all":
-        return _FINAL_SQL.format(cfac="AND c.facility_id = :fid" if fid else "",
-                                 cpayer="AND upper(coalesce(nullif(c.receiver_id, ''), nullif(c.payer_id, ''))) = upper(:payer)" if payer else "",
-                                 cut="AND last_ra <= :cut" if cut else "")
-    sql = _AGG_SQL
-    if cut:
-        sql = sql.replace("WHERE r.remittance_date >= :since",
-                          "WHERE r.remittance_date >= :since AND r.remittance_date <= :cut")
-    return sql.format(fac="AND r.facility_id = :fid" if fid else "", stage=_stage_sql(stage),
-                      payer="AND upper(coalesce(nullif(c.receiver_id, ''), nullif(c.payer_id, ''), r.payer_id)) = upper(:payer)" if payer else "")
 
-
-AMOUNT_BASIS = {"all": "final denied (net - paid, latest submission, de-duplicated RAs)",
-                "new": "first RA (first-pass denial), per line",
-                "redenied": "re-denial of a resubmission (per RA), per line"}
-
-
-def _aggregate(db: Session, fid: Optional[int], payer: Optional[str], months: int, stage: str = "new") -> list[dict]:
-    key = ("agg", fid, payer, months, stage, date.today())
+def _rates(db: Session, fid, payer, d0, d1) -> dict:
+    """{treatment month: (denied, remitted)} - the Dashboard's denied / remitted."""
+    key = ("rate", fid, payer, d0, d1)
     hit = _CACHE.get(key)
     if hit and time.time() - hit[0] < TTL:
         return hit[1]
-    sql = _agg_sql(stage, fid, payer)
-    # one extra month so the first displayed month has a "previous" to compare with
-    rows = [dict(r) for r in db.execute(text(sql), {"since": _month_start(months), "fid": fid,
-                                                     "payer": payer}).mappings()]
+    pexpr = "upper(coalesce(nullif(c.receiver_id, ''), nullif(c.payer_id, '')))"
+    sql = _MONTH_RATE_SQL["all"].format(fac="AND o.facility_id = :fid" if fid else "",
+                                        payer=f"AND {pexpr} = upper(:payer)" if payer else "")
+    from ..services import claim_cycle
+    claim_cycle.ensure(db)
+    out = {r["month"]: (float(r["denied"] or 0), float(r["remitted"] or 0))
+           for r in db.execute(text(sql), {"d0": d0, "d1": d1, "fid": fid, "payer": payer}).mappings()}
+    _CACHE[key] = (time.time(), out)
+    return out
+
+
+def _agg_sql(fid, payer, detail: bool = False) -> str:
+    return _FINAL_SQL.format(cfac="AND c.facility_id = :fid" if fid else "",
+                             cpayer="AND upper(coalesce(nullif(c.receiver_id, ''), nullif(c.payer_id, ''))) = upper(:payer)" if payer else "",
+                             extra="lu.act, lu.reason," if detail else "",
+                             gextra=", lu.act, lu.reason" if detail else "")
+
+
+AMOUNT_BASIS = {"all": "denied after resubmissions (Final Rejection + Resub Rejected), same as the Dashboard; months are treatment months"}
+
+
+def _aggregate(db: Session, fid: Optional[int], payer: Optional[str], d0, d1, detail: bool = False) -> list[dict]:
+    key = ("agg", fid, payer, d0, d1, detail)
+    hit = _CACHE.get(key)
+    if hit and time.time() - hit[0] < TTL:
+        return hit[1]
+    from ..services import claim_cycle
+    claim_cycle.ensure(db)
+    rows = [dict(r) for r in db.execute(text(_agg_sql(fid, payer, detail)),
+                                         {"d0": d0, "d1": d1, "fid": fid, "payer": payer}).mappings()]
     for r in rows:
         r["amount"] = float(r["amount"] or 0)
     _CACHE[key] = (time.time(), rows)
@@ -212,79 +252,60 @@ def _pct(cur: float, prev: float) -> Optional[float]:
 def monthly(
     facility_id: Optional[int] = None,
     payer: Optional[str] = None,
-    stage: str = Query("new", pattern="^(new|redenied|all)$"),
-    months: int = Query(6, ge=1, le=24),
+    stage: str = Query("all", pattern="^(new|redenied|all)$"),
+    months: Optional[int] = Query(None, ge=1, le=24),
+    date_from: Optional[date] = None,
+    date_to: Optional[date] = None,
     top: int = Query(15, ge=1, le=100),
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    """Top denial codes per payer per month with change vs the previous month."""
+    """Top denial codes per payer per TREATMENT month (Dashboard period), with change vs the previous month."""
     fid = _scope(user, facility_id)
-    rows = _aggregate(db, fid, payer, months, stage)
-    all_months = sorted({r["month"] for r in rows})
-    shown = all_months[-months:]
-    prev_of = {m: (all_months[i - 1] if i else None) for i, m in enumerate(all_months)}
-
+    d0, d1 = _period(date_from, date_to)
+    rows = _aggregate(db, fid, payer, d0, d1)
+    shown = _months_between(d0, d1)
     cell = {(r["month"], r["payer"], r["code"]): r for r in rows}
-    # The current month is partial: compare it with the SAME days of the previous month
-    # (1st..yesterday), and with the code's usual pace over the 3 full months before.
-    today = date.today()
-    cur_m = today.strftime("%Y-%m")
-    mtd_prev, usual = {}, defaultdict(list)
-    if cur_m in shown and today.day > 1:
-        pm_start = _month_start(1)
-        pm_cut = pm_start.replace(day=min(today.day - 1, 28 if pm_start.month == 2 else 30))
-        sql = _agg_sql(stage, fid, payer, cut=True)
-        for r in db.execute(text(sql), {"since": pm_start, "cut": pm_cut, "fid": fid, "payer": payer}).mappings():
-            mtd_prev[(r["payer"], r["code"])] = (int(r["lines"]), float(r["amount"] or 0))
-    full = [m for m in all_months if m < cur_m][-3:]
-    for r in rows:
-        if r["month"] in full:
-            usual[(r["payer"], r["code"])].append(r["lines"])
     out = []
-    for m in shown:
-        pm = prev_of[m]
-        month_rows = sorted((r for r in rows if r["month"] == m), key=lambda r: -r["lines"])[:top * 5]
+    for i, m in enumerate(shown):
+        pm = shown[i - 1] if i else None
+        before = shown[max(0, i - 3):i]
+        month_rows = sorted((r for r in rows if r["month"] == m), key=lambda r: -r["amount"])[:top * 5]
         for r in month_rows:
-            k = (r["payer"], r["code"])
-            if m == cur_m and today.day > 1:
-                pl, pa = mtd_prev.get(k, (0, 0.0))
-                frac = (today.day - 1) / 30.4
-            else:
-                p = cell.get((pm, r["payer"], r["code"])) if pm else None
-                pl, pa = (p["lines"], p["amount"]) if p else (0, 0.0)
-                frac = 1.0
-            u = usual.get(k, [])
-            usual_lines = (sum(u) / len(full)) * frac if full and m == cur_m else (
-                sum(u) / len(full) if full and u else None)
-            vs_usual = _pct(r["lines"], usual_lines) if usual_lines else None
-            attention = (r["lines"] >= 20 and usual_lines is not None and r["lines"] >= 1.5 * usual_lines) or (
-                r["lines"] >= 20 and not usual_lines)
+            p = cell.get((pm, r["payer"], r["code"])) if pm else None
+            pl, pa = (p["lines"], p["amount"]) if p else (0, 0.0)
+            u = [cell[(x, r["payer"], r["code"])]["amount"] for x in before if (x, r["payer"], r["code"]) in cell]
+            usual_amt = sum(u) / len(before) if before and u else None
+            attention = r["amount"] >= 2000 and (usual_amt is None or r["amount"] >= 1.5 * usual_amt)
             out.append({
                 "month": m, "payer": r["payer"], "denial_code": r["code"], "description": denial_description(r["code"], r["descr"]),
                 "payer_name": payer_name(r["payer"], r["payer_name"]), "lines": r["lines"], "claims": r["claims"], "amount": round(r["amount"], 2),
                 "prev_lines": pl, "prev_amount": round(pa, 2),
-                "change_lines": r["lines"] - pl, "change_pct": _pct(r["lines"], pl),
+                "change_lines": r["lines"] - pl, "change_amount": round(r["amount"] - pa, 2), "change_pct": _pct(r["amount"], pa),
                 "has_rule": bool(_rules_for(r["code"])),
-                "usual_lines": round(usual_lines, 1) if usual_lines else None, "vs_usual_pct": vs_usual,
-                "attention": bool(attention),
-                "compare": "same days of previous month" if m == cur_m and today.day > 1 else "previous month",
+                "usual_amount": round(usual_amt, 2) if usual_amt else None,
+                "vs_usual_pct": _pct(r["amount"], usual_amt) if usual_amt else None,
+                "attention": bool(attention), "compare": "previous treatment month",
             })
-
-    # monthly totals (chart) and per-payer totals
     totals = defaultdict(lambda: {"lines": 0, "amount": 0.0})
     payers = defaultdict(lambda: {"lines": 0, "amount": 0.0, "name": None})
     for r in rows:
-        if r["month"] in shown:
-            totals[r["month"]]["lines"] += r["lines"]; totals[r["month"]]["amount"] += r["amount"]
-            payers[r["payer"]]["lines"] += r["lines"]; payers[r["payer"]]["amount"] += r["amount"]
-            payers[r["payer"]]["name"] = payers[r["payer"]]["name"] or payer_name(r["payer"], r["payer_name"])
+        totals[r["month"]]["lines"] += r["lines"]; totals[r["month"]]["amount"] += r["amount"]
+        payers[r["payer"]]["lines"] += r["lines"]; payers[r["payer"]]["amount"] += r["amount"]
+        payers[r["payer"]]["name"] = payers[r["payer"]]["name"] or payer_name(r["payer"], r["payer_name"])
+    rates = _rates(db, fid, payer, d0, d1)
+    def _rate(d, rm):
+        return round(100 * d / rm, 1) if rm > 0.005 else None
+    td = sum(v[0] for v in rates.values()); tr = sum(v[1] for v in rates.values())
     return {
-        "months": shown, "partial_month": date.today().strftime("%Y-%m"), "amount_basis": AMOUNT_BASIS.get(stage),
+        "months": shown, "date_from": d0.isoformat(), "date_to": (d1 - __import__("datetime").timedelta(days=1)).isoformat(),
+        "partial_month": date.today().strftime("%Y-%m"), "amount_basis": AMOUNT_BASIS["all"],
         "rows": out,
-        "totals": [{"month": m, "lines": totals[m]["lines"], "amount": round(totals[m]["amount"], 2)}
-                   for m in shown],
-        "payers": sorted(({"payer": k, **v} for k, v in payers.items()), key=lambda x: -x["lines"]),
+        "totals": [{"month": m, "lines": totals[m]["lines"], "amount": round(totals[m]["amount"], 2),
+                    "denial_rate_pct": _rate(*rates.get(m, (0.0, 0.0))), "remitted": round(rates.get(m, (0, 0))[1], 2),
+                    "rate_denied": round(rates.get(m, (0, 0))[0], 2)} for m in shown],
+        "period": {"denied": round(td, 2), "remitted": round(tr, 2), "denial_rate_pct": _rate(td, tr)},
+        "payers": sorted(({"payer": k, **v} for k, v in payers.items()), key=lambda x: -x["amount"]),
     }
 
 
@@ -292,17 +313,20 @@ def monthly(
 def rule_coverage(
     facility_id: Optional[int] = None,
     payer: Optional[str] = None,
-    stage: str = Query("new", pattern="^(new|redenied|all)$"),
-    months: int = Query(6, ge=1, le=24),
+    stage: str = Query("all", pattern="^(new|redenied|all)$"),
+    months: Optional[int] = Query(None, ge=1, le=24),
+    date_from: Optional[date] = None,
+    date_to: Optional[date] = None,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
     """Per denial code: volume, amount, trend, and which scrubber rules / playbook entries cover it."""
     fid = _scope(user, facility_id)
-    rows = _aggregate(db, fid, payer, months, stage)
-    all_months = sorted({r["month"] for r in rows})
-    shown = set(all_months[-months:])
-    # trend compares the last two COMPLETE months (the current month is partial)
+    d0, d1 = _period(date_from, date_to)
+    rows = _aggregate(db, fid, payer, d0, d1)
+    all_months = _months_between(d0, d1)
+    shown = set(all_months)
+    # trend compares the last two COMPLETE treatment months in the period
     cur = date.today().strftime("%Y-%m")
     complete = [m for m in all_months if m < cur]
     last = complete[-1] if complete else None
@@ -313,12 +337,12 @@ def rule_coverage(
     for r in rows:
         a = agg[r["code"]]
         if r["month"] in shown:
-            a["lines"] += r["lines"]; a["amount"] += r["amount"]; a["payers"][r["payer"]] += r["lines"]
+            a["lines"] += r["lines"]; a["amount"] += r["amount"]; a["payers"][r["payer"]] += r["amount"]
             a["descr"] = a["descr"] or r["descr"]
         if r["month"] == last:
-            a["last"] += r["lines"]
+            a["last"] += r["amount"]
         if r["month"] == prev:
-            a["prev"] += r["lines"]
+            a["prev"] += r["amount"]
 
     playbook = [dict(p) for p in db.execute(text(
         "SELECT pattern, category, owner, action FROM resub_playbook WHERE is_active "
@@ -332,7 +356,7 @@ def rule_coverage(
         except re.error:
             pass
 
-    total = sum(a["lines"] for a in agg.values()) or 1
+    total = sum(a["amount"] for a in agg.values()) or 1   # shares are of the denied AMOUNT
     out = []
     for code, a in agg.items():
         if not a["lines"]:
@@ -342,21 +366,22 @@ def rule_coverage(
         top_payers = sorted(a["payers"].items(), key=lambda x: -x[1])[:3]
         out.append({
             "denial_code": code, "description": denial_description(code, a["descr"]),
-            "lines": a["lines"], "share_pct": round(100.0 * a["lines"] / total, 1),
+            "lines": a["lines"], "share_pct": round(100.0 * a["amount"] / total, 1),
             "amount": round(a["amount"], 2),
-            "last_month": a["last"], "prev_month": a["prev"], "change_pct": _pct(a["last"], a["prev"]),
-            "top_payers": [{"payer": k, "name": payer_name(k), "lines": v} for k, v in top_payers],
+            "last_month": round(a["last"], 2), "prev_month": round(a["prev"], 2), "change_pct": _pct(a["last"], a["prev"]),
+            "top_payers": [{"payer": k, "name": payer_name(k), "amount": round(v, 2)} for k, v in top_payers],
             "rules": rules,
             "coverage": "exact" if any(r["exact"] for r in rules) else ("family" if rules else "none"),
             "playbook": ({"category": pb["category"], "owner": pb["owner"], "action": pb["action"]}
                          if pb else None),
         })
     out.sort(key=lambda x: -x["amount"])
-    covered = sum(x["lines"] for x in out if x["coverage"] != "none")
+    covered = sum(x["amount"] for x in out if x["coverage"] != "none")
     return {
         "months": sorted(shown), "trend_months": [prev, last],
         "summary": {"codes": len(out), "lines": sum(x["lines"] for x in out),
-                    "covered_lines_pct": round(100.0 * covered / total, 1),
+                    "amount": round(sum(x["amount"] for x in out), 2),
+                    "covered_lines_pct": round(100.0 * covered / total, 1),   # share of the denied AMOUNT covered
                     "gap_codes": sum(1 for x in out if x["coverage"] == "none")},
         "codes": out,
     }
@@ -366,20 +391,22 @@ def rule_coverage(
 def export_xlsx(
     facility_id: Optional[int] = None,
     payer: Optional[str] = None,
-    stage: str = Query("new", pattern="^(new|redenied|all)$"),
-    months: int = Query(6, ge=1, le=24),
+    stage: str = Query("all", pattern="^(new|redenied|all)$"),
+    months: Optional[int] = Query(None, ge=1, le=24),
+    date_from: Optional[date] = None,
+    date_to: Optional[date] = None,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    """Excel: denials by RA month x payer x code, plus scrubber rule coverage."""
+    """Excel: denials by treatment month x payer x code, plus scrubber rule coverage."""
     import io
     from fastapi.responses import StreamingResponse
     from openpyxl import Workbook
     from openpyxl.styles import Font, PatternFill
     from openpyxl.utils import get_column_letter
 
-    m = monthly(facility_id=facility_id, payer=payer, stage=stage, months=months, top=100, db=db, user=user)
-    cov = rule_coverage(facility_id=facility_id, payer=payer, stage=stage, months=months, db=db, user=user)
+    m = monthly(facility_id=facility_id, payer=payer, date_from=date_from, date_to=date_to, top=100, db=db, user=user)
+    cov = rule_coverage(facility_id=facility_id, payer=payer, date_from=date_from, date_to=date_to, db=db, user=user)
     wb = Workbook()
 
     def sheet(ws, header, rows, money=()):
@@ -399,27 +426,26 @@ def export_xlsx(
                         c.number_format = "#,##0.00"
 
     ws = wb.active
-    ws.title = "By RA month"
-    sheet(ws, ["RA month", "Receiver / TPA", "Receiver name", "Denial code", "Description", "Denied lines",
-               "Claims", "Denied AED", "Prev month lines", "Change %", "Scrubber rule"],
+    ws.title = "By treatment month"
+    sheet(ws, ["Treatment month", "Receiver / TPA", "Receiver name", "Denial code", "Description", "Denied lines",
+               "Claims", "Denied AED", "Prev month AED", "Change % (AED)", "Scrubber rule"],
           [[r["month"], r["payer"], r.get("payer_name"), r["denial_code"], r["description"], r["lines"],
-            r["claims"], r["amount"], r.get("prev_lines"), r.get("change_pct"), "yes" if r.get("has_rule") else "no rule"]
+            r["claims"], r["amount"], r.get("prev_amount"), r.get("change_pct"), "yes" if r.get("has_rule") else "no rule"]
            for r in m["rows"]], money=(8,))
     sheet(wb.create_sheet("Rule coverage"),
-          ["Denial code", "Description", "Denied lines", "Share %", "Denied AED", "Last month", "Prev month",
-           "Change %", "Top payers", "Coverage", "Scrubber rules", "Resub playbook"],
+          ["Denial code", "Description", "Denied lines", "Share % (AED)", "Denied AED", "Last month AED", "Prev month AED",
+           "Change % (AED)", "Top payers (AED)", "Coverage", "Scrubber rules", "Resub playbook"],
           [[c["denial_code"], c["description"], c["lines"], c.get("share_pct"), c["amount"], c.get("last_month"),
             c.get("prev_month"), c.get("change_pct"),
-            ", ".join(f'{payer_name(p["payer"]) or p["payer"]} ({p["lines"]})' for p in c.get("top_payers", [])),
+            ", ".join(f'{payer_name(p["payer"]) or p["payer"]} ({p["amount"]:,.0f})' for p in c.get("top_payers", [])),
             c.get("coverage"), "; ".join(str(x.get("rule") or x.get("id") or x) if isinstance(x, dict) else str(x)
                                          for x in c.get("rules", []) or []),
             (c.get("playbook") or {}).get("title") if isinstance(c.get("playbook"), dict) else c.get("playbook")]
            for c in cov["codes"]], money=(5,))
     info = wb.create_sheet("About")
-    for line in ["Months are RA (remittance) months: the date the payer sent the remittance advice, "
-                 "not the treatment (encounter) month.",
-                 "Denied AED: stage new = first RA (first-pass) net minus paid per activity; stage all = final denied (net - paid, latest submission, de-duplicated RAs). Descriptions: DHA eClaimLink denial code list.",
-                 f"Facility: {facility_id or 'all'} · Payer: {payer or 'all'} · Window: {months} months · "
+    for line in ["Months are treatment (original encounter) months, the same period and figures as the Dashboard.",
+                 "Denied AED = denied after resubmissions (Final Rejection + Resub Rejected), spread over the claim's denied lines by their latest denial code. Denial rate = denied AED / remitted AED (claims with at least one RA). Shares and changes are by denied AED. Descriptions: DHA eClaimLink denial code list.",
+                 f"Facility: {facility_id or 'all'} · Payer: {payer or 'all'} · Period: {m['date_from']} to {m['date_to']} · "
                  f"Generated {time.strftime('%Y-%m-%d %H:%M')}"]:
         info.append([line])
     info.column_dimensions["A"].width = 110
@@ -432,11 +458,17 @@ def export_xlsx(
 # ---------------------------------------------------------------------------
 # Drill-down: what is really behind one denial code
 # ---------------------------------------------------------------------------
+# Claims in the Dashboard period (original treatment date) that are still denied after resubmissions; each service
+# line once, taken from its latest RA (no double counting across a claim's RAs).
 _DRILL_SQL = """
-SELECT r.id rid, r.facility_id, f.facility_name, r.claim_id, r.remittance_date, r.tpa_comments,
+WITH oc AS (SELECT facility_id, claim_id FROM claim_outcome(current_date)
+            WHERE denied > 0.01 AND enc0 >= :since AND enc0 < :until {ofac}),
+x AS (
+SELECT DISTINCT ON (r.facility_id, r.claim_id, d.activity_id)
+       r.id rid, r.facility_id, f.facility_name, r.claim_id, r.remittance_date, r.tpa_comments,
        upper(coalesce(nullif(c.receiver_id, ''), nullif(c.payer_id, ''), r.payer_id)) payer,
        c.payer_id ins, c.member_id, c.encounter_start::date enc,
-       d.activity_id, d.activity_code, d.activity_type,
+       d.activity_id, d.activity_code, d.activity_type, d.denial_code dc,
        greatest(coalesce(d.net, d.gross, 0) - coalesce(d.paid_amount, 0), 0) amt,
        a.activity_description adesc,
        coalesce(nullif(a.clinician_id, ''), c.clinician_id) clin,
@@ -444,14 +476,15 @@ SELECT r.id rid, r.facility_id, f.facility_name, r.claim_id, r.remittance_date, 
        (SELECT dx.diagnosis_code || coalesce(' ' || dx.diagnosis_description, '')
           FROM claim_diagnoses dx WHERE dx.claim_id_fk = c.id
           ORDER BY (dx.diagnosis_type = 'Primary') DESC, dx.sequence_no NULLS LAST LIMIT 1) dx
-FROM remittances r
+FROM oc
+JOIN remittances r ON r.facility_id = oc.facility_id AND r.claim_id = oc.claim_id
 JOIN remittance_activity_details d ON d.remittance_id_fk = r.id
 JOIN facilities f ON f.id = r.facility_id AND f.facility_code <> 'GHAF-001'
 LEFT JOIN claims c ON c.facility_id = r.facility_id AND c.claim_id = r.claim_id AND c.resubmission_key = ''
 LEFT JOIN claim_activities a ON a.claim_id_fk = c.id AND a.activity_id = d.activity_id
-WHERE r.remittance_date >= :since AND r.remittance_date < :until
-  AND d.denial_code = :code
-  {fac} {payer} {stage}
+WHERE true {payer}
+ORDER BY r.facility_id, r.claim_id, d.activity_id, r.remittance_date DESC, r.id DESC)
+SELECT * FROM x WHERE dc = :code AND amt > 0.005
 LIMIT 50000
 """
 
@@ -461,18 +494,19 @@ SELECT d.activity_code act,
        split_part((SELECT dx.diagnosis_code FROM claim_diagnoses dx WHERE dx.claim_id_fk = c.id
                    ORDER BY (dx.diagnosis_type = 'Primary') DESC, dx.sequence_no NULLS LAST LIMIT 1), ' ', 1) dx,
        count(*) n
-FROM remittances r
+FROM (SELECT facility_id, claim_id FROM claim_outcome(current_date)
+      WHERE remitted AND enc0 >= :since AND enc0 < :until {ofac}) oc
+JOIN remittances r ON r.facility_id = oc.facility_id AND r.claim_id = oc.claim_id
+  AND r.id = (SELECT max(r2.id) FROM remittances r2 WHERE r2.facility_id = oc.facility_id AND r2.claim_id = oc.claim_id)
 JOIN remittance_activity_details d ON d.remittance_id_fk = r.id
 JOIN facilities f ON f.id = r.facility_id AND f.facility_code <> 'GHAF-001'
 LEFT JOIN claims c ON c.facility_id = r.facility_id AND c.claim_id = r.claim_id AND c.resubmission_key = ''
-WHERE r.remittance_date >= :since AND r.remittance_date < :until
-  AND d.activity_code = ANY(:acts)
-  {fac} {payer} {stage}
+WHERE d.activity_code = ANY(:acts) {payer}
 GROUP BY 1, 2
 """
 
 
-def _patterns(db, rows, fid, payer, month, months, top_n=12, stage="new"):
+def _patterns(db, rows, fid, payer, month, d0, d1, top_n=12):
     """Service x principal diagnosis pairs behind a denial code, with how often the pair is denied when
     remitted (same RA window, payer and facility), the most used TPA remark and the main clinician."""
     from collections import Counter, defaultdict
@@ -484,9 +518,9 @@ def _patterns(db, rows, fid, payer, month, months, top_n=12, stage="new"):
         g[(r["activity_code"] or "—", dxc)].append(r)
     total = len(rows)
     top = sorted(g.items(), key=lambda kv: -sum(x["amt"] for x in kv[1]))[:top_n]
-    since, until = _month_range(month, months)
+    since, until = _month_range(month, d0, d1)
     sql = _RATE_SQL.format(
-        fac="AND r.facility_id = :fid" if fid else "", stage=_stage_sql(stage),
+        ofac="AND facility_id = :fid" if fid else "",
         payer="AND upper(coalesce(nullif(c.receiver_id, ''), nullif(c.payer_id, ''), r.payer_id)) = upper(:payer)" if payer else "")
     billed = {(x.act, x.dx): x.n for x in db.execute(text(sql), {
         "since": since, "until": until, "fid": fid, "payer": payer,
@@ -529,23 +563,25 @@ def comment_theme(txt: Optional[str]) -> Optional[str]:
     return t[:160] if len(t) >= 4 else None
 
 
-def _month_range(month: Optional[str], months: int):
+def _month_range(month: Optional[str], d0, d1):
     if month:
         y, m = map(int, month.split("-"))
         start = date(y, m, 1)
         end = date(y + (m == 12), m % 12 + 1, 1)
         return start, end
-    return _month_start(months - 1), date.today().replace(day=28) + __import__("datetime").timedelta(days=10)
+    return d0, d1
 
 
-def _drill_rows(db, fid, payer, code, month, months, stage="new"):
-    since, until = _month_range(month, months)
-    key = ("drill", fid, payer, code, since, until, stage, date.today())
+def _drill_rows(db, fid, payer, code, month, d0, d1):
+    since, until = _month_range(month, d0, d1)
+    key = ("drill", fid, payer, code, since, until)
     hit = _CACHE.get(key)
     if hit and time.time() - hit[0] < TTL:
         return hit[1]
+    from ..services import claim_cycle
+    claim_cycle.ensure(db)
     sql = _DRILL_SQL.format(
-        fac="AND r.facility_id = :fid" if fid else "", stage=_stage_sql(stage),
+        ofac="AND facility_id = :fid" if fid else "",
         payer="AND upper(coalesce(nullif(c.receiver_id, ''), nullif(c.payer_id, ''), r.payer_id)) = upper(:payer)" if payer else "")
     rows = [dict(r) for r in db.execute(text(sql), {"since": since, "until": until, "code": code,
                                                      "fid": fid, "payer": payer}).mappings()]
@@ -580,14 +616,17 @@ def drilldown(
     facility_id: Optional[int] = None,
     payer: Optional[str] = None,
     month: Optional[str] = Query(None, pattern=r"^\d{4}-\d{2}$"),
-    stage: str = Query("new", pattern="^(new|redenied|all)$"),
-    months: int = Query(6, ge=1, le=24),
+    stage: str = Query("all", pattern="^(new|redenied|all)$"),
+    months: Optional[int] = Query(None, ge=1, le=24),
+    date_from: Optional[date] = None,
+    date_to: Optional[date] = None,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
     """One denial code: TPA comment themes, services, clinicians, diagnoses, payers and sample claims."""
     fid = _scope(user, facility_id)
-    rows = _drill_rows(db, fid, payer, code, month, months, stage)
+    d0, d1 = _period(date_from, date_to)
+    rows = _drill_rows(db, fid, payer, code, month, d0, d1)
     with_comment = sum(1 for r in rows if (r["tpa_comments"] or "").strip())
     ref_only = sum(1 for r in rows if (r["tpa_comments"] or "").strip() and not r["themes"])
     exploded = [dict(r, theme=t) for r in rows for t in r["themes"]]
@@ -609,14 +648,14 @@ def drilldown(
             for t in _top(rows, lambda r: r["facility_name"], 8)]
     samples = sorted(rows, key=lambda r: -r["amt"])[:25]
     return {
-        "code": code, "description": denial_description(code), "month": month, "months": months,
+        "code": code, "description": denial_description(code), "month": month, "date_from": d0.isoformat(),
         "lines": len(rows), "claims": len({r["rid"] for r in rows}),
         "amount": round(sum(r["amt"] for r in rows), 2),
         "comment_coverage_pct": round(100 * with_comment / len(rows), 1) if rows else None,
         "reference_only_pct": round(100 * ref_only / len(rows), 1) if rows else None,
         "truncated": len(rows) >= 50000,
         "themes": themes, "activities": acts, "clinicians": clins, "diagnoses": dxs,
-        "patterns": _patterns(db, rows, fid, payer, month, months, stage=stage), "stage": stage,
+        "patterns": _patterns(db, rows, fid, payer, month, d0, d1), "stage": "all",
         "payers": pays, "facilities": facs,
         "samples": [{"facility_name": r["facility_name"], "claim_id": r["claim_id"],
                      "ra_date": r["remittance_date"].isoformat(), "payer": r["payer"], "insurer": r["ins"],
@@ -632,8 +671,10 @@ def drilldown_xlsx(
     facility_id: Optional[int] = None,
     payer: Optional[str] = None,
     month: Optional[str] = Query(None, pattern=r"^\d{4}-\d{2}$"),
-    stage: str = Query("new", pattern="^(new|redenied|all)$"),
-    months: int = Query(6, ge=1, le=24),
+    stage: str = Query("all", pattern="^(new|redenied|all)$"),
+    months: Optional[int] = Query(None, ge=1, le=24),
+    date_from: Optional[date] = None,
+    date_to: Optional[date] = None,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
@@ -645,8 +686,9 @@ def drilldown_xlsx(
     from openpyxl.utils import get_column_letter
 
     fid = _scope(user, facility_id)
-    rows = _drill_rows(db, fid, payer, code, month, months, stage)
-    d = drilldown(code=code, facility_id=facility_id, payer=payer, month=month, stage=stage, months=months, db=db, user=user)
+    d0, d1 = _period(date_from, date_to)
+    rows = _drill_rows(db, fid, payer, code, month, d0, d1)
+    d = drilldown(code=code, facility_id=facility_id, payer=payer, month=month, date_from=date_from, date_to=date_to, db=db, user=user)
     wb = Workbook()
 
     def sheet(ws, header, data):
@@ -676,7 +718,7 @@ def drilldown_xlsx(
             r["dx"], round(r["amt"], 2), " | ".join(r["themes"]), r["tpa_comments"]] for r in rows])
     about = wb.create_sheet("About")
     for line in [f"Denial code {code}: {d['description'] or ''}",
-                 f"RA month {month or f'last {months} months'} · facility {facility_id or 'all'} · TPA {payer or 'all'}",
+                 f"Treatment month {month or 'whole period'} · facility {facility_id or 'all'} · TPA {payer or 'all'}",
                  f"{d['lines']:,} denied lines; {d['comment_coverage_pct']}% have a TPA comment (SN 03/2019 6.1.3 makes it mandatory).",
                  "Comment theme = TPA comment with numbering, IDs, dates and amounts removed, so the same reason groups together."]:
         about.append([line])
@@ -796,8 +838,10 @@ _CAT_SQL = _AGG_SQL.replace(
 def categories(
     facility_id: Optional[int] = None,
     payer: Optional[str] = None,
-    stage: str = Query("new", pattern="^(new|redenied|all)$"),
-    months: int = Query(6, ge=1, le=24),
+    stage: str = Query("all", pattern="^(new|redenied|all)$"),
+    months: Optional[int] = Query(None, ge=1, le=24),
+    date_from: Optional[date] = None,
+    date_to: Optional[date] = None,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
@@ -805,16 +849,14 @@ def categories(
     from ..services.denial_category import classify
     from ..services.resub_worklist import _matcher, ensure_playbook
     fid = _scope(user, facility_id)
-    key = ("cat", fid, payer, months, stage, date.today())
+    d0, d1 = _period(date_from, date_to)
+    key = ("cat", fid, payer, d0, d1)
     hit = _CACHE.get(key)
     if hit and time.time() - hit[0] < TTL:
         return hit[1]
-    sql = _CAT_SQL.format(fac="AND r.facility_id = :fid" if fid else "",
-                          stage=_stage_sql(stage if stage != "all" else "x"),
-                          payer="AND upper(coalesce(nullif(c.receiver_id, ''), nullif(c.payer_id, ''), r.payer_id)) = upper(:payer)" if payer else "")
-    rows = db.execute(text(sql), {"since": _month_start(months), "fid": fid, "payer": payer}).mappings().all()
+    rows = _aggregate(db, fid, payer, d0, d1, detail=True)
     match = _matcher(ensure_playbook(db))
-    shown = sorted({r["month"] for r in rows})[-months:]
+    shown = _months_between(d0, d1)
     memo: dict = {}
     by_cat = defaultdict(lambda: {"lines": 0, "amount": 0.0, "months": defaultdict(int), "codes": defaultdict(int)})
     by_code = defaultdict(lambda: defaultdict(int))
@@ -828,13 +870,13 @@ def categories(
         cat = memo[k]
         b = by_cat[cat]
         b["lines"] += r["lines"]; b["amount"] += float(r["amount"] or 0)
-        b["months"][r["month"]] += r["lines"]; b["codes"][r["code"]] += r["lines"]
+        b["months"][r["month"]] += float(r["amount"] or 0); b["codes"][r["code"]] += float(r["amount"] or 0)
         by_code[r["code"]][cat] += r["lines"]
-    total = sum(b["lines"] for b in by_cat.values()) or 1
+    total = sum(b["amount"] for b in by_cat.values()) or 1   # shares are of the denied AMOUNT
     out = {
-        "months": shown, "basis": AMOUNT_BASIS.get(stage if stage != "all" else "new"),
-        "categories": sorted(({"category": c, "lines": b["lines"], "share_pct": round(100.0 * b["lines"] / total, 1),
-                               "amount": round(b["amount"], 2), "by_month": [b["months"].get(m, 0) for m in shown],
+        "months": shown, "basis": AMOUNT_BASIS["all"],
+        "categories": sorted(({"category": c, "lines": b["lines"], "share_pct": round(100.0 * b["amount"] / total, 1),
+                               "amount": round(b["amount"], 2), "by_month": [round(b["months"].get(m, 0), 2) for m in shown],
                                "top_codes": sorted(b["codes"].items(), key=lambda x: -x[1])[:4]}
                               for c, b in by_cat.items()), key=lambda x: -x["amount"]),
         "by_code": {code: sorted(v.items(), key=lambda x: -x[1]) for code, v in by_code.items()},

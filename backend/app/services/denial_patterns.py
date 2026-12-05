@@ -1,10 +1,11 @@
 """
 denial_patterns.py — evidence for the Denial intelligence page (/calibration).
 
-One pass over the last 12 months of encounters (latest submission per claim, RA rows de-duplicated on
-facility_id, claim_id, ra_file_id, net_amount, paid_amount, denial_amount) gives one row per activity line:
-  first-RA denial code / paid, total paid over all RAs (final denied = net - all payments), and whether the
-  claim was resubmitted after its first RA and got an RA back (resubmission outcome known).
+One pass over the claims treated in the chosen period (original treatment date, default Last 12 months - the
+Dashboard period) that have at least one RA. Dashboard basis: each line's denied AED = the claim's denied after
+resubmissions (claim_outcome) spread over its coded lines; code = the line's latest denial code. All rates are
+denied AED / remitted AED. RAs are never de-duplicated (ra_file_id is reused across a claim's RAs).
+Resubmission success = AED recovered of the AED denied at first RA, on lines resubmitted and answered.
 From that it builds pattern cards: code family, payer-specific, diagnosis-service mismatch, repeat tests
 (presub_queries.REPEAT_TESTS), consultation follow-up (7 / 28-day rule), missing prior authorization.
 Every card keeps FACTS (counts, rates, amounts) apart from the interpretation (cause / action).
@@ -31,32 +32,51 @@ CONSULT_RX = r"^(9|10|11)(\.0[12])?$"
 FAMILIES = ("MNEC", "AUTH", "CODE", "PRCE", "CLAI", "DUPL", "ELIG", "TIME", "COPY", "NCOV", "BENX")
 
 _SETUP = [
+    # Dashboard basis: claims treated in the period (original treatment date) with at least one RA; each line's
+    # denied = the claim's denied after resubmissions (Final Rejection + Resub Rejected, claim_outcome) spread over
+    # its coded lines by (line net - all payments); code = the line's latest denial code. RAs are NOT de-duplicated
+    # (ra_file_id is reused across a claim's RAs).
     """CREATE TEMP TABLE dp_l AS
     WITH c AS (
-      SELECT DISTINCT ON (facility_id, claim_id) id, facility_id, claim_id, encounter_start::date enc, member_id,
-             upper(coalesce(nullif(receiver_id,''), payer_id)) payer
-      FROM claims WHERE encounter_start >= current_date - 365
-      ORDER BY facility_id, claim_id, submission_date DESC NULLS LAST, id DESC),
+      SELECT o.lid id, o.facility_id, o.claim_id, o.enc0::date enc, coalesce(cl.member_id, '') member_id,
+             upper(coalesce(nullif(cl.receiver_id,''), cl.payer_id)) payer, o.denied cden
+      FROM claim_outcome(current_date) o JOIN claims cl ON cl.id = o.lid
+      WHERE o.remitted AND o.enc0 >= :d0 AND o.enc0 < :d1),
+    -- the full set of service lines: latest correction, else the original submission (a resubmission or
+    -- reconciliation often carries only the denied lines)
+    full_sub AS (SELECT DISTINCT ON (x.facility_id, x.claim_id) x.facility_id, x.claim_id, x.id
+                 FROM claims x JOIN c USING (facility_id, claim_id)
+                 WHERE x.resubmission_key IN ('', 'correction')
+                 ORDER BY x.facility_id, x.claim_id, (x.resubmission_key = 'correction') DESC,
+                          x.submission_date DESC NULLS LAST, x.id DESC),
     rs AS (SELECT x.facility_id, x.claim_id, min(x.submission_date) first_resub
            FROM claims x JOIN c USING (facility_id, claim_id) WHERE x.resubmission_key <> '' GROUP BY 1, 2),
-    r AS (SELECT DISTINCT ON (r.facility_id, r.claim_id, r.ra_file_id, r.net_amount, r.paid_amount, r.denial_amount)
-                 r.id, r.facility_id, r.claim_id, r.remittance_date
-          FROM remittances r JOIN c USING (facility_id, claim_id)
-          ORDER BY r.facility_id, r.claim_id, r.ra_file_id, r.net_amount, r.paid_amount, r.denial_amount, r.id),
-    g AS (SELECT r.facility_id, r.claim_id, ad.activity_id, sum(ad.paid_amount) paid,
+    r AS (SELECT r.id, r.facility_id, r.claim_id, r.remittance_date FROM remittances r JOIN c USING (facility_id, claim_id)),
+    g AS (SELECT r.facility_id, r.claim_id, ad.activity_id, sum(coalesce(ad.paid_amount, 0)) paid,
+                 max(ad.activity_code) ract, max(coalesce(ad.net, ad.gross, 0)) rnet,
                  min(r.remittance_date) first_ra, max(r.remittance_date) last_ra,
-                 (array_agg(ad.denial_code ORDER BY r.remittance_date, coalesce(ad.denial_code,'') = ''))[1] code,
-                 (array_agg(ad.paid_amount ORDER BY r.remittance_date))[1] first_paid
-          FROM r JOIN remittance_activity_details ad ON ad.remittance_id_fk = r.id GROUP BY 1, 2, 3)
-    SELECT c.facility_id fid, c.claim_id, c.id cpk, c.enc, coalesce(c.member_id, '') member_id, c.payer,
-           a.activity_code act, a.net, g.paid, g.first_ra, g.last_ra, g.first_paid,
-           coalesce(nullif(a.authorization_id, ''), '') auth,
-           CASE WHEN a.net - g.first_paid > 0.01 AND coalesce(g.code, '') <> '' THEN upper(g.code) END code,
-           (rs.first_resub > g.first_ra AND g.last_ra > rs.first_resub) AS rs_ra,
+                 (array_agg(nullif(ad.denial_code, '') ORDER BY r.remittance_date DESC, r.id DESC)
+                    FILTER (WHERE nullif(ad.denial_code, '') IS NOT NULL))[1] code,
+                 (array_agg(coalesce(ad.paid_amount, 0) ORDER BY r.remittance_date, r.id))[1] first_paid
+          FROM r JOIN remittance_activity_details ad ON ad.remittance_id_fk = r.id GROUP BY 1, 2, 3),
+    l0 AS (
+      SELECT c.facility_id fid, c.claim_id, c.id cpk, c.enc, c.member_id, c.payer, c.cden,
+             coalesce(a.activity_code, g.ract) act, coalesce(a.net, g.rnet, 0) net, g.paid, g.first_ra, g.last_ra, g.first_paid, g.code,
+             coalesce(nullif(a.authorization_id, ''), '') auth,
+             CASE WHEN g.code IS NOT NULL THEN greatest(coalesce(a.net, g.rnet, 0) - g.paid, 0) ELSE 0 END un,
+             (rs.first_resub > g.first_ra AND g.last_ra > rs.first_resub) AS rs_ra
+      FROM c JOIN g ON g.facility_id = c.facility_id AND g.claim_id = c.claim_id
+      LEFT JOIN full_sub fs ON fs.facility_id = c.facility_id AND fs.claim_id = c.claim_id
+      LEFT JOIN claim_activities a ON a.claim_id_fk = coalesce(fs.id, c.id) AND a.activity_id = g.activity_id
+      LEFT JOIN rs ON rs.facility_id = c.facility_id AND rs.claim_id = c.claim_id),
+    l1 AS (SELECT *, sum(un) OVER w tot, count(code) OVER w ncoded FROM l0
+           WINDOW w AS (PARTITION BY fid, claim_id))
+    SELECT fid, claim_id, cpk, enc, member_id, payer, act, net, paid, first_ra, last_ra, first_paid, auth, rs_ra,
+           d.den, CASE WHEN d.den > 0.01 THEN upper(code) END code,
+           CASE WHEN net - first_paid > 0.01 THEN upper(code) END acode,
            NULL::int gap, false rep
-    FROM c JOIN claim_activities a ON a.claim_id_fk = c.id
-    JOIN g ON g.facility_id = c.facility_id AND g.claim_id = c.claim_id AND g.activity_id = a.activity_id
-    LEFT JOIN rs ON rs.facility_id = c.facility_id AND rs.claim_id = c.claim_id""",
+    FROM l1, LATERAL (SELECT CASE WHEN cden <= 0.01 OR code IS NULL THEN 0
+                                  WHEN tot > 0.01 THEN un * cden / tot ELSE cden / ncoded END den) d""",
     "ANALYZE dp_l",
     """CREATE TEMP TABLE dp_dx AS SELECT DISTINCT ON (d.claim_id_fk) d.claim_id_fk cpk, d.diagnosis_code dx
        FROM claim_diagnoses d JOIN (SELECT DISTINCT cpk FROM dp_l) u ON u.cpk = d.claim_id_fk
@@ -79,45 +99,56 @@ _SETUP = [
 ]
 
 _AGG = """
-    SELECT fid, payer, act, code, count(*) n, sum(net) net,
-           sum(CASE WHEN code IS NOT NULL THEN net - first_paid ELSE 0 END) den_amt,
-           sum(CASE WHEN code IS NOT NULL THEN greatest(net - paid, 0) ELSE 0 END) fin_amt,
-           count(*) FILTER (WHERE code IS NOT NULL AND rs_ra) rs_n,
-           count(*) FILTER (WHERE code IS NOT NULL AND rs_ra AND net - paid <= 0.01) rs_paid,
-           sum(CASE WHEN code IS NOT NULL AND rs_ra THEN net - first_paid ELSE 0 END) rs_den,
-           sum(CASE WHEN code IS NOT NULL AND rs_ra THEN least(paid - first_paid, net - first_paid) ELSE 0 END) rs_rec,
+    SELECT fid, payer, act, code, acode, count(*) n, sum(net) net,
+           sum(den) den_amt, sum(den) fin_amt,
+           count(*) FILTER (WHERE acode IS NOT NULL AND rs_ra) rs_n,
+           count(*) FILTER (WHERE acode IS NOT NULL AND rs_ra AND net - paid <= 0.01) rs_paid,
+           coalesce(sum(net - first_paid) FILTER (WHERE acode IS NOT NULL AND rs_ra), 0) rs_den,
+           coalesce(sum(greatest(least(paid - first_paid, net - first_paid), 0)) FILTER (WHERE acode IS NOT NULL AND rs_ra), 0) rs_rec,
            count(*) FILTER (WHERE auth = '') no_auth,
            count(*) FILTER (WHERE auth = '' AND left(code, 4) = 'AUTH') no_auth_den,
            count(*) FILTER (WHERE left(code, 4) = 'AUTH') auth_den,
+           coalesce(sum(net) FILTER (WHERE auth = ''), 0) no_auth_net,
+           coalesce(sum(den) FILTER (WHERE auth = '' AND left(code, 4) = 'AUTH'), 0) no_auth_den_amt,
+           coalesce(sum(den) FILTER (WHERE left(code, 4) = 'AUTH'), 0) auth_den_amt,
            CASE WHEN act = ANY(:rep) THEN rep END rep,
            CASE WHEN gap IS NULL THEN NULL WHEN gap <= 7 THEN 'le7' WHEN gap <= 28 THEN 'd8_28' ELSE 'gt28' END gapb
-    FROM dp_l GROUP BY fid, payer, act, code, 16, 17"""
+    FROM dp_l GROUP BY fid, payer, act, code, acode, 20, 21"""
 
 _DXAGG = """
     SELECT l.fid, l.act, x.dx, count(*) n, count(*) FILTER (WHERE left(l.code, 4) IN ('MNEC', 'CODE')) den,
-           sum(CASE WHEN left(l.code, 4) IN ('MNEC', 'CODE') THEN l.net - l.first_paid ELSE 0 END) den_amt
+           sum(l.net) net, sum(CASE WHEN left(l.code, 4) IN ('MNEC', 'CODE') THEN l.den ELSE 0 END) den_amt
     FROM dp_l l JOIN dp_dx x USING (cpk) GROUP BY 1, 2, 3 HAVING count(*) >= 10"""
 
 # worst still-unpaid lines per facility x family (+ repeat / follow-up lines) for the per-claim list
 _SAMPLES = """
     SELECT * FROM (
-      SELECT fid, claim_id, act, code, payer, enc, first_ra, round(greatest(net - paid, 0), 2) unpaid,
+      SELECT fid, claim_id, act, code, payer, enc, first_ra, round(den::numeric, 2) unpaid,
              rep, gap, x.dx,
              row_number() OVER (PARTITION BY fid, CASE WHEN rep THEN 'REP' WHEN gap <= 28 THEN 'FUP'
-                                ELSE left(code, 4) END ORDER BY first_ra DESC, net - paid DESC) rn
+                                ELSE left(code, 4) END ORDER BY den DESC, first_ra DESC) rn
       FROM dp_l LEFT JOIN dp_dx x USING (cpk)
-      WHERE code IS NOT NULL AND net - paid > 0.01 AND first_ra >= current_date - 60) s WHERE rn <= 8"""
+      WHERE code IS NOT NULL AND den > 0.01) s WHERE rn <= 8"""
+
+# Dashboard denial % per facility for the same period (exact claim-level figures)
+_FAC = """
+    SELECT facility_id fid, coalesce(sum(net), 0) rnet, coalesce(sum(denied), 0) den
+    FROM claim_outcome(current_date) WHERE remitted AND enc0 >= :d0 AND enc0 < :d1 GROUP BY 1"""
 
 
-def _compute(db) -> dict:
+def _compute(db, d0, d1) -> dict:
     t0 = time.time()
-    p = {"rep": list(REPEAT_TESTS), "d80061": REPEAT_TESTS["80061"][1], "d83036": REPEAT_TESTS["83036"][1]}
+    p = {"rep": list(REPEAT_TESTS), "d80061": REPEAT_TESTS["80061"][1], "d83036": REPEAT_TESTS["83036"][1],
+         "d0": d0, "d1": d1}
+    from . import claim_cycle
+    claim_cycle.ensure(db)
     try:
         for s in _SETUP:
             db.execute(text(s), p)
         agg = [dict(r._mapping) for r in db.execute(text(_AGG), p)]
         dx = [dict(r._mapping) for r in db.execute(text(_DXAGG))]
         smp = [dict(r._mapping) for r in db.execute(text(_SAMPLES))]
+        fac = {r.fid: (float(r.rnet), float(r.den)) for r in db.execute(text(_FAC), p)}
         asof = db.execute(text("SELECT max(first_ra) FROM dp_l")).scalar()
     finally:
         db.rollback()   # drops nothing permanent; temp tables go with the transaction / connection
@@ -134,38 +165,57 @@ def _compute(db) -> dict:
                     r[k] = float(v)
     for r in smp:
         r["unpaid"] = float(r["unpaid"]); r["enc"] = str(r["enc"]); r["first_ra"] = str(r["first_ra"])
-    return {"agg": agg, "dx": dx, "samples": smp, "as_of": str(asof) if asof else None,
+    return {"agg": agg, "dx": dx, "samples": smp, "fac": fac, "date_from": str(d0), "date_to": str(d1),
+            "as_of": str(asof) if asof else None,
             "computed_at": time.strftime("%Y-%m-%d %H:%M"), "compute_s": round(time.time() - t0, 1)}
 
 
-def _refresh(session_factory):
+_PCACHE: dict = {}   # (d0, d1 exclusive) -> {"t", "data", "busy", "err"}
+
+
+def _refresh(session_factory, key):
     db = session_factory()
     try:
-        data = _compute(db)
+        data = _compute(db, *key)
         with _LOCK:
-            _CACHE.update(t=time.time(), data=data, err=None)
+            _PCACHE[key].update(t=time.time(), data=data, err=None)
     except Exception as e:  # keep serving the stale copy
         with _LOCK:
-            _CACHE["err"] = str(e)
+            _PCACHE[key]["err"] = str(e)
     finally:
         db.close()
         with _LOCK:
-            _CACHE["busy"] = False
+            _PCACHE[key]["busy"] = False
 
 
-def get_data(session_factory, force: bool = False, wait: bool = False):
-    """Cached dataset; refreshes in the background when older than TTL (stale copy served meanwhile)."""
+def get_data(session_factory, force: bool = False, wait: bool = False, d0=None, d1=None):
+    """Cached dataset for the treatment-date period [d0, d1); refreshed in the background when older than TTL."""
+    import datetime as _dt
+    t = _dt.date.today()
+    if d0 is None:
+        y, m = t.year, t.month - 11
+        while m <= 0:
+            m += 12; y -= 1
+        d0 = _dt.date(y, m, 1)
+    if d1 is None:
+        d1 = t + _dt.timedelta(days=1)
+    key = (d0, d1)
     with _LOCK:
-        stale = force or _CACHE["data"] is None or time.time() - _CACHE["t"] > TTL
-        start = stale and not _CACHE["busy"]
+        c = _PCACHE.setdefault(key, {"t": 0.0, "data": None, "busy": False, "err": None})
+        stale = force or c["data"] is None or time.time() - c["t"] > TTL
+        start = stale and not c["busy"]
         if start:
-            _CACHE["busy"] = True
+            c["busy"] = True
+        if len(_PCACHE) > 12:   # keep the cache small
+            for k in sorted(_PCACHE, key=lambda k: _PCACHE[k]["t"])[:len(_PCACHE) - 12]:
+                if k != key and not _PCACHE[k]["busy"]:
+                    _PCACHE.pop(k, None)
     if start:
         if wait:
-            _refresh(session_factory)
+            _refresh(session_factory, key)
         else:
-            threading.Thread(target=_refresh, args=(session_factory,), daemon=True).start()
-    return _CACHE["data"], _CACHE["busy"], _CACHE["err"]
+            threading.Thread(target=_refresh, args=(session_factory, key), daemon=True).start()
+    return c["data"], c["busy"], c["err"]
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -205,9 +255,10 @@ def _resub(rows):
     den = sum(r["rs_den"] for r in rows); rec = sum(r["rs_rec"] for r in rows)
     if not n:
         return None
-    pp = _pct(paid, n)
-    verdict = "yes" if pp >= 40 else "selective" if pp >= 20 else "no"
-    return {"n": n, "paid": paid, "paid_pct": pp, "recovered_pct": _pct(rec, den), "verdict": verdict}
+    rp = _pct(rec, den) or 0.0      # AED recovered of the AED resubmitted (first-RA denial)
+    verdict = "yes" if rp >= 40 else "selective" if rp >= 20 else "no"
+    return {"n": n, "paid": paid, "paid_pct": rp, "recovered_pct": rp, "paid_lines_pct": _pct(paid, n),
+            "denied_amt": round(den), "recovered_amt": round(rec), "verdict": verdict}
 
 
 def _top(rows, key, k=3):
@@ -234,6 +285,7 @@ def build(data: dict, facility_id: int | None, stopped: set, pname=lambda x: x) 
     D = [r for r in A if r["code"]]
     den_n = sum(r["n"] for r in D); den_amt = sum(r["den_amt"] for r in D); fin_amt = sum(r["fin_amt"] for r in D)
     cards = []
+    rem_all = sum(v[0] for f, v in (data.get("fac") or {}).items() if keep(f)) or tot_net
 
     # 1) code families
     fam_rows = defaultdict(list)
@@ -243,14 +295,15 @@ def build(data: dict, facility_id: int | None, stopped: set, pname=lambda x: x) 
         if fam not in FAMILIES:
             continue
         n = sum(r["n"] for r in rows); amt = sum(r["den_amt"] for r in rows)
-        if n < 20 or amt < 0.01 * den_amt:
+        if amt < 500 or amt < 0.01 * den_amt:
             continue
         codes = _top([dict(r, code_=r["code"]) for r in rows], "code_", 3)
         payers = _top(rows, "payer", 3); acts = _top(rows, "act", 3)
         pay_share = payers[0][1][1] / amt if payers else 0
         act_share = acts[0][1][1] / amt if acts else 0
-        facts = [f"{n:,} lines denied at first RA ({_pct(n, tot_n)}% of all lines), AED {amt:,.0f}",
-                 f"AED {sum(r['fin_amt'] for r in rows):,.0f} still unpaid after all RAs"]
+        facts = [f"AED {amt:,.0f} denied after resubmissions ({_pct(amt, den_amt)}% of all denied AED, "
+                 f"{_pct(amt, rem_all)}% of remitted AED)",
+                 f"{n:,} service lines"]
         cause = FAMILY_TEXT[fam][0]
         if pay_share >= 0.5:
             cause += f" Concentrated at {pname(payers[0][0])} ({pay_share:.0%} of the amount) — looks like that payer's policy."
@@ -259,43 +312,45 @@ def build(data: dict, facility_id: int | None, stopped: set, pname=lambda x: x) 
         cards.append({
             "id": f"fam-{fam}", "kind": "family", "family": fam,
             "title": f"{fam} — {denial_description(codes[0][0]) or codes[0][0]}" if codes else fam,
-            "key_figure": {"value": round(amt), "label": "AED denied (first RA)"},
+            "key_figure": {"value": round(amt), "label": "AED denied (after resubmissions)"},
             "facts": facts,
-            "chips": ([{"label": f"{c} · {v[0]:,}", "tone": "denied", "title": denial_description(c) or ""} for c, v in codes]
+            "chips": ([{"label": f"{c} · AED {v[1]:,.0f}", "tone": "denied", "title": denial_description(c) or ""} for c, v in codes]
                       + [{"label": f"{pname(p)} · AED {v[1]:,.0f}", "tone": "ink"} for p, v in payers[:2]]
-                      + [{"label": f"CPT {a} · {v[0]:,}", "tone": "pending"} for a, v in acts[:2]]),
+                      + [{"label": f"CPT {a} · AED {v[1]:,.0f}", "tone": "pending"} for a, v in acts[:2]]),
             "cause": cause, "action": FAMILY_TEXT[fam][1],
-            "resub": _resub(rows),
+            "resub": _resub([r for r in A if (r["acode"] or "")[:4] == fam]),
             "claims": _claims(S, lambda s, f=fam: (s["code"] or "")[:4] == f and not s["rep"] and not (s["gap"] is not None and s["gap"] <= 28)),
         })
 
     # 2) payer-specific: one payer denies a service that the others pay
-    by_pa = defaultdict(lambda: [0, 0, 0.0, []])
-    by_a = defaultdict(lambda: [0, 0])
+    # n/on = remitted AED (line net), d/od = denied AED; cnt = lines (evidence threshold)
+    by_pa = defaultdict(lambda: [0.0, 0.0, 0, []])
+    by_a = defaultdict(lambda: [0.0, 0.0, 0])
     for r in A:
-        k = (r["payer"], r["act"]); by_pa[k][0] += r["n"]; by_a[r["act"]][0] += r["n"]
+        k = (r["payer"], r["act"]); by_pa[k][0] += r["net"]; by_pa[k][2] += r["n"]
+        by_a[r["act"]][0] += r["net"]; by_a[r["act"]][2] += r["n"]
         if r["code"]:
-            by_pa[k][1] += r["n"]; by_pa[k][2] += r["den_amt"]; by_pa[k][3].append(r); by_a[r["act"]][1] += r["n"]
+            by_pa[k][1] += r["den_amt"]; by_pa[k][3].append(r); by_a[r["act"]][1] += r["den_amt"]
     ps = []
-    for (p, a), (n, d, amt, rows) in by_pa.items():
-        on, od = by_a[a][0] - n, by_a[a][1] - d
-        if n < 30 or on < 100:
+    for (p, a), (n, d, cnt, rows) in by_pa.items():
+        on, od, ocnt = by_a[a][0] - n, by_a[a][1] - d, by_a[a][2] - cnt
+        if cnt < 30 or ocnt < 100 or n <= 0 or on <= 0:
             continue
         pr, orr = d / n, od / on
         if pr >= 0.4 and pr >= 3 * max(orr, 0.01):
-            ps.append((amt, p, a, n, d, on, od, rows))
-    for amt, p, a, n, d, on, od, rows in sorted(ps, reverse=True)[:4]:
+            ps.append((d, p, a, n, d, on, od, rows))
+    for amt, p, a, n, d, on, od, rows in sorted(ps, key=lambda x: -x[0])[:4]:
         top = _top([dict(r, code_=r["code"]) for r in rows], "code_", 2)
         cards.append({
             "id": f"payer-{p}-{a}", "kind": "payer", "family": top[0][0][:4] if top else None,
             "title": f"{pname(p)} denies {a} that other payers pay",
             "key_figure": {"value": _pct(d, n), "label": f"% denied at {pname(p)} vs {_pct(od, on)}% elsewhere", "unit": "%"},
-            "facts": [f"{pname(p)}: {d:,} of {n:,} lines of {a} denied (AED {amt:,.0f})",
-                      f"Other payers: {od:,} of {on:,} denied ({_pct(od, on)}%)"],
-            "chips": [{"label": f"{c} · {v[0]:,}", "tone": "denied", "title": denial_description(c) or ""} for c, v in top],
+            "facts": [f"{pname(p)}: AED {d:,.0f} of AED {n:,.0f} remitted for {a} denied",
+                      f"Other payers: AED {od:,.0f} of AED {on:,.0f} denied ({_pct(od, on)}%)"],
+            "chips": [{"label": f"{c} · AED {v[1]:,.0f}", "tone": "denied", "title": denial_description(c) or ""} for c, v in top],
             "cause": "Same service, same facilities, very different outcome — a payer policy or contract rule, not a documentation slip.",
             "action": f"Agree the rule with {pname(p)} (contract / policy). Until then, check this service for {pname(p)} members before billing; resubmit only with new evidence.",
-            "resub": _resub(rows),
+            "resub": _resub([r for r in A if r["payer"] == p and r["act"] == a and r["acode"]]),
             "claims": _claims(S, lambda s, p=p, a=a: s["payer"] == p and s["act"] == a),
         })
 
@@ -303,21 +358,22 @@ def build(data: dict, facility_id: int | None, stopped: set, pname=lambda x: x) 
     for code, (name, days) in REPEAT_TESTS.items():
         rr = [r for r in A if r["act"] == code]
         rep = [r for r in rr if r["rep"]]; first = [r for r in rr if not r["rep"]]
-        rn, rd = sum(r["n"] for r in rep), sum(r["n"] for r in rep if r["code"])
-        fn, fd = sum(r["n"] for r in first), sum(r["n"] for r in first if r["code"])
-        if rn < 20:
+        rc = sum(r["n"] for r in rep)
+        rn, rd = sum(r["net"] for r in rep), sum(r["den_amt"] for r in rep)
+        fn, fd = sum(r["net"] for r in first), sum(r["den_amt"] for r in first)
+        if rc < 20:
             continue
         top = _top([dict(r, code_=r["code"]) for r in rep if r["code"]], "code_", 2)
         cards.append({
             "id": f"repeat-{code}", "kind": "repeat", "family": "MNEC",
             "title": f"{name} ({code}) repeated within {days} days",
             "key_figure": {"value": _pct(rd, rn), "label": f"% denied when repeated vs {_pct(fd, fn)}% otherwise", "unit": "%"},
-            "facts": [f"{rn:,} repeat tests within {days} days, {rd:,} denied (AED {sum(r['den_amt'] for r in rep):,.0f})",
-                      f"Not repeated: {fd:,} of {fn:,} denied ({_pct(fd, fn)}%)"],
-            "chips": [{"label": f"{c} · {v[0]:,}", "tone": "denied", "title": denial_description(c) or ""} for c, v in top],
+            "facts": [f"{rc:,} repeat tests within {days} days: AED {rd:,.0f} of AED {rn:,.0f} remitted denied",
+                      f"Not repeated: AED {fd:,.0f} of AED {fn:,.0f} denied ({_pct(fd, fn)}%)"],
+            "chips": [{"label": f"{c} · AED {v[1]:,.0f}", "tone": "denied", "title": denial_description(c) or ""} for c, v in top],
             "cause": f"Payers allow one {name.lower()} per {days} days unless a clinical change is documented.",
             "action": f"Check the last {name.lower()} date before ordering; if repeated, document the reason (new symptoms, therapy change) in the case sheet.",
-            "resub": _resub([r for r in rep if r["code"]]),
+            "resub": _resub([r for r in rep if r["acode"]]),
             "claims": _claims(S, lambda s, c=code: s["rep"] and s["act"] == c),
         })
 
@@ -325,35 +381,35 @@ def build(data: dict, facility_id: int | None, stopped: set, pname=lambda x: x) 
     cons = [r for r in A if r["act"] in ("9", "10", "11")]
     b = {k: [r for r in cons if r["gapb"] == k] for k in ("le7", "d8_28")}
     base = [r for r in cons if r["gapb"] in (None, "gt28")]
-    bn, bd = sum(r["n"] for r in base), sum(r["n"] for r in base if r["code"])
-    st = {k: (sum(r["n"] for r in v), sum(r["n"] for r in v if r["code"]), sum(r["den_amt"] for r in v)) for k, v in b.items()}
-    if st["le7"][0] + st["d8_28"][0] >= 20:
+    bn, bd = sum(r["net"] for r in base), sum(r["den_amt"] for r in base)
+    st = {k: (sum(r["net"] for r in v), sum(r["den_amt"] for r in v), sum(r["den_amt"] for r in v)) for k, v in b.items()}
+    if sum(r["n"] for r in b["le7"] + b["d8_28"]) >= 20:
         fu = [r for r in b["le7"] + b["d8_28"] if r["code"]]
         top = _top([dict(r, code_=r["code"]) for r in fu], "code_", 2)
         cards.append({
             "id": "consult-followup", "kind": "followup", "family": top[0][0][:4] if top else None,
             "title": "Full consultation billed soon after a previous visit",
             "key_figure": {"value": _pct(st["d8_28"][1], st["d8_28"][0]), "label": f"% denied at 8–28 days vs {_pct(bd, bn)}% for new visits", "unit": "%"},
-            "facts": [f"≤7 days: {st['le7'][1]:,} of {st['le7'][0]:,} denied ({_pct(st['le7'][1], st['le7'][0])}%)",
-                      f"8–28 days: {st['d8_28'][1]:,} of {st['d8_28'][0]:,} denied ({_pct(st['d8_28'][1], st['d8_28'][0])}%)",
-                      f"No visit in 28 days: {bd:,} of {bn:,} ({_pct(bd, bn)}%) · AED {st['le7'][2] + st['d8_28'][2]:,.0f} at stake"],
-            "chips": [{"label": f"{c} · {v[0]:,}", "tone": "denied", "title": denial_description(c) or ""} for c, v in top],
+            "facts": [f"≤7 days: AED {st['le7'][1]:,.0f} of AED {st['le7'][0]:,.0f} denied ({_pct(st['le7'][1], st['le7'][0])}%)",
+                      f"8–28 days: AED {st['d8_28'][1]:,.0f} of AED {st['d8_28'][0]:,.0f} denied ({_pct(st['d8_28'][1], st['d8_28'][0])}%)",
+                      f"No visit in 28 days: AED {bd:,.0f} of AED {bn:,.0f} ({_pct(bd, bn)}%) · AED {st['le7'][2] + st['d8_28'][2]:,.0f} denied"],
+            "chips": [{"label": f"{c} · AED {v[1]:,.0f}", "tone": "denied", "title": denial_description(c) or ""} for c, v in top],
             "cause": "Payers expect a free follow-up (.01, net 0) within 7 days and a repeat consultation (.02) at 8–28 days, not a new full consultation.",
             "action": "Bill 9.01/10.01 (net 0) within 7 days and the .02 code at 8–28 days; the ERP should look up the last visit date.",
-            "resub": _resub(fu),
+            "resub": _resub([r for r in b["le7"] + b["d8_28"] if r["acode"]]),
             "claims": _claims(S, lambda s: s["gap"] is not None and s["gap"] <= 28 and s["act"] in ("9", "10", "11")),
         })
 
     # 5) missing authorization
-    na = sum(r["no_auth"] for r in A); nad = sum(r["no_auth_den"] for r in A); ad_ = sum(r["auth_den"] for r in A)
-    wa, wad = tot_n - na, ad_ - nad
-    if ad_ >= 20:
+    na = sum(r["no_auth_net"] for r in A); nad = sum(r["no_auth_den_amt"] for r in A); ad_ = sum(r["auth_den_amt"] for r in A)
+    wa, wad = tot_net - na, ad_ - nad
+    if sum(r["auth_den"] for r in A) >= 20:
         cards.append({
             "id": "auth-missing", "kind": "auth", "family": "AUTH",
             "title": "Authorization denials: blank vs. filled approval number",
-            "key_figure": {"value": _pct(nad, ad_), "label": "% of AUTH denials had no approval number on the line", "unit": "%"},
-            "facts": [f"AUTH denial rate {_pct(nad, na)}% on lines without approval vs {_pct(wad, wa)}% with one",
-                      f"{ad_:,} AUTH-denied lines in total"],
+            "key_figure": {"value": _pct(nad, ad_), "label": "% of AUTH denied AED had no approval number on the line", "unit": "%"},
+            "facts": [f"AUTH denial {_pct(nad, na)}% of remitted AED on lines without approval vs {_pct(wad, wa)}% with one",
+                      f"AED {ad_:,.0f} AUTH-denied in total"],
             "chips": [],
             "cause": ("Most AUTH denials are lines billed without any approval — a front-office step was skipped."
                       if nad >= wad else
@@ -364,35 +420,39 @@ def build(data: dict, facility_id: int | None, stopped: set, pname=lambda x: x) 
         })
 
     # 6) diagnosis-service mismatch (MNEC/CODE)
-    act_t = defaultdict(lambda: [0, 0])
+    act_t = defaultdict(lambda: [0.0, 0.0, 0])
     for r in DX:
-        act_t[r["act"]][0] += r["n"]; act_t[r["act"]][1] += r["den"]
-    combo = defaultdict(lambda: [0, 0, 0.0])
+        act_t[r["act"]][0] += r["net"]; act_t[r["act"]][1] += r["den_amt"]; act_t[r["act"]][2] += r["n"]
+    combo = defaultdict(lambda: [0.0, 0.0, 0])
     for r in DX:
-        c = combo[(r["act"], r["dx"])]; c[0] += r["n"]; c[1] += r["den"]; c[2] += r["den_amt"]
+        c = combo[(r["act"], r["dx"])]; c[0] += r["net"]; c[1] += r["den_amt"]; c[2] += r["n"]
     mm = []
-    for (a, dx), (n, d, amt) in combo.items():
-        on, od = act_t[a][0] - n, act_t[a][1] - d
-        if n >= 20 and d / n >= 0.5 and on >= 50 and od / on <= d / n / 2:
-            mm.append((amt, a, dx, n, d, on, od))
-    mm.sort(reverse=True)
+    for (a, dx), (n, d, cnt) in combo.items():
+        on, od, ocnt = act_t[a][0] - n, act_t[a][1] - d, act_t[a][2] - cnt
+        if cnt >= 20 and ocnt >= 50 and n > 0 and on > 0 and d / n >= 0.5 and od / on <= d / n / 2:
+            mm.append((d, a, dx, n, d, on, od))
+    mm.sort(key=lambda x: -x[0])
     if mm:
         top = mm[:5]
         cards.append({
             "id": "dx-mismatch", "kind": "dx", "family": "MNEC",
             "title": "Service × principal diagnosis pairs that payers reject",
             "key_figure": {"value": round(sum(x[0] for x in top)), "label": "AED denied (MNEC/CODE) on the top pairs"},
-            "facts": [f"{a} with {dx}: {d:,}/{n:,} denied ({_pct(d, n)}%) vs {_pct(od, on)}% with other diagnoses" for _, a, dx, n, d, on, od in top[:3]],
+            "facts": [f"{a} with {dx}: AED {d:,.0f} of AED {n:,.0f} denied ({_pct(d, n)}%) vs {_pct(od, on)}% with other diagnoses" for _, a, dx, n, d, on, od in top[:3]],
             "chips": [{"label": f"{a} + {dx}", "tone": "denied"} for _, a, dx, *_r in top],
             "cause": "The same service is paid with other principal diagnoses — the coded diagnosis does not justify it.",
             "action": "Clinicians: order these services only with a supporting diagnosis, or code the actual indication as principal.",
-            "resub": _resub([r for r in D if r["code"][:4] in ("MNEC", "CODE")]),
+            "resub": _resub([r for r in A if (r["acode"] or "")[:4] in ("MNEC", "CODE")]),
             "claims": _claims(S, lambda s, keys={(x[1], x[2]) for x in top}: (s["act"], s["dx"]) in keys),
         })
 
+    F = [v for f, v in (data.get("fac") or {}).items() if keep(f)]
+    rnet = sum(v[0] for v in F); dden = sum(v[1] for v in F)
     return {
         "as_of": data["as_of"], "computed_at": data["computed_at"], "compute_s": data["compute_s"],
-        "summary": {"lines": tot_n, "net": round(tot_net), "denied_lines": den_n, "denied_rate": _pct(den_n, tot_n),
-                    "denied_amt": round(den_amt), "final_unpaid": round(fin_amt), "resub": _resub(D)},
+        "date_from": data.get("date_from"), "date_to": data.get("date_to"),
+        "summary": {"lines": tot_n, "net": round(tot_net), "denied_lines": den_n,
+                    "denied_rate": _pct(dden, rnet), "remitted": round(rnet), "denied_amt": round(dden),
+                    "coded_denied_amt": round(den_amt), "final_unpaid": round(dden), "resub": _resub([r for r in A if r["acode"]])},
         "cards": cards,
     }

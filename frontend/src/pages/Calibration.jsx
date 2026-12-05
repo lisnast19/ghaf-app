@@ -11,6 +11,7 @@ import apiClient from "../api/client";
 import { useAuth } from "../context/AuthContext";
 import { readFacility, saveFacility } from "../utils/facility";
 import useFacilityDefault from "../hooks/useFacilityDefault";
+import { presets, readRange, saveRange } from "../utils/period";
 
 const PrepareResubmission = lazy(() => import("../components/resub/PrepareResubmission"));
 
@@ -118,8 +119,8 @@ function PatternCard({ c, onPrepareResubmission }) {
       <div className="mt-auto flex flex-wrap items-center gap-2 border-t border-hairline pt-2">
         {v ? (
           <span className={`rounded px-2 py-0.5 text-xs font-semibold ${v.cls}`}
-            title={`${c.resub.paid} of ${c.resub.n} resubmitted lines with an RA back were paid in full`}>
-            {v.label}: {c.resub.paid_pct}% paid · {c.resub.recovered_pct ?? "—"}% AED recovered
+            title={`AED ${(c.resub.recovered_amt ?? 0).toLocaleString()} recovered of AED ${(c.resub.denied_amt ?? 0).toLocaleString()} resubmitted (${c.resub.n} lines answered)`}>
+            {v.label}: {c.resub.recovered_pct ?? "—"}% of the AED recovered
           </span>
         ) : <span className="text-xs text-slate-400">No resubmission history</span>}
         {c.claims?.length > 0 && (
@@ -162,6 +163,11 @@ export default function Calibration({ onPrepareResubmission: onPrepareProp } = {
   });
   const isSuperAdmin = useFacilityDefault(facilities, facilityId, setFacilityId);
 
+  // same treatment-date period as the Dashboard, Facility alerts and Denial trends (shared, default Last 12 months)
+  const [range, setRange] = useState(() => { const r = readRange(); return { from: r.from, to: r.to }; });
+  const rangeOk = range.from && range.to && range.from <= range.to;
+  useEffect(() => { if (rangeOk) saveRange(range); }, [range]); // eslint-disable-line react-hooks/exhaustive-deps
+  const per = rangeOk ? { date_from: range.from, date_to: range.to } : {};
   const [tab, setTab] = useState("patterns"); // patterns | files | queue | codes | rules
   const [patterns, setPatterns] = useState(null);
   const [patScope, setPatScope] = useState("facility"); // facility | all
@@ -224,7 +230,7 @@ export default function Calibration({ onPrepareResubmission: onPrepareProp } = {
   async function loadPatterns(fid, scope = patScope, refresh = false) {
     clearTimeout(patTimer.current);
     try {
-      const params = scope === "all" ? {} : { facility_id: fid };
+      const params = scope === "all" ? { ...per } : { facility_id: fid, ...per };
       if (refresh) params.refresh = true;
       const r = await apiClient.get("/calibration/patterns", { params });
       setPatterns(r.data);
@@ -240,8 +246,8 @@ export default function Calibration({ onPrepareResubmission: onPrepareProp } = {
     setLoading(true); setError(null);
     try {
       const [r1, r3, r4] = await Promise.all([
-        apiClient.get("/calibration/rule-stats",         { params: { facility_id: fid } }),
-        apiClient.get("/calibration/denial-codes",       { params: { facility_id: fid } }),
+        apiClient.get("/calibration/rule-stats",         { params: { facility_id: fid, ...per } }),
+        apiClient.get("/calibration/denial-codes",       { params: { facility_id: fid, ...per } }),
         apiClient.get("/calibration/file-denial-summary",{ params: { facility_id: fid } }),
       ]);
       apiClient.get("/calibration/resubmission-files", { params: { facility_id: fid } }).then(r => setCrFiles(r.data)).catch(() => setCrFiles([]));
@@ -255,6 +261,16 @@ export default function Calibration({ onPrepareResubmission: onPrepareProp } = {
       await loadQueue(fid, queueDateFrom, queueDateTo);
     }
   }
+
+  // period change: reload the period-based tabs (patterns, rule precision, denial codes)
+  const firstRange = useRef(true);
+  useEffect(() => {
+    if (firstRange.current) { firstRange.current = false; return; }
+    if (!rangeOk || !facilityId) return;
+    loadPatterns(facilityId);
+    apiClient.get("/calibration/rule-stats", { params: { facility_id: facilityId, ...per } }).then(r => setRuleStats(r.data)).catch(() => {});
+    apiClient.get("/calibration/denial-codes", { params: { facility_id: facilityId, ...per } }).then(r => setDenialCodes(r.data)).catch(() => {});
+  }, [range.from, range.to]); // eslint-disable-line react-hooks/exhaustive-deps
 
   function handleFacilityChange(id) {
     setFacilityId(id);
@@ -311,6 +327,17 @@ export default function Calibration({ onPrepareResubmission: onPrepareProp } = {
         </button>
       </div>
 
+      <div className="flex flex-wrap items-center gap-2 text-xs">
+        <span className="gh-label">Period (treatment date, same as Dashboard) — Patterns, Denial Codes, Rule Precision</span>
+        {presets().map(p => (
+          <button key={p.label} onClick={() => setRange({ from: p.from, to: p.to })}
+            className={`gh-chip ${range.from === p.from && range.to === p.to ? "gh-chip-brand" : "gh-chip-neutral"}`}>{p.label}</button>
+        ))}
+        <input type="date" className="gh-input py-1 text-xs" value={range.from} onChange={e => setRange(r => ({ ...r, from: e.target.value }))} />
+        <span>–</span>
+        <input type="date" className="gh-input py-1 text-xs" value={range.to} onChange={e => setRange(r => ({ ...r, to: e.target.value }))} />
+      </div>
+
       {error && <div className="rounded-lg bg-red-50 p-3 text-sm text-red-700">{error}</div>}
 
       {/* KPI cards */}
@@ -362,16 +389,16 @@ export default function Calibration({ onPrepareResubmission: onPrepareProp } = {
             </div>
             {patterns?.summary && (
               <p className="text-xs text-slate-500">
-                Last 12 months of encounters · {patterns.summary.lines.toLocaleString()} lines ·{" "}
-                <span className="font-semibold text-denied">{patterns.summary.denied_rate}% denied at first RA</span> (AED {patterns.summary.denied_amt.toLocaleString()}) ·
-                AED {patterns.summary.final_unpaid.toLocaleString()} still unpaid · resubmissions paid in full {patterns.summary.resub?.paid_pct ?? "—"}% ·
+                Treated {patterns.date_from} – {range.to} ·{" "}
+                <span className="font-semibold text-denied">Denial {patterns.summary.denied_rate ?? "—"}% of remitted</span> (AED {patterns.summary.denied_amt.toLocaleString()} of AED {(patterns.summary.remitted || 0).toLocaleString()}, same as the Dashboard) ·
+                resubmissions recovered {patterns.summary.resub?.recovered_pct ?? "—"}% of the AED resubmitted ·
                 RA up to {patterns.as_of} · computed {patterns.computed_at}{patterns.refreshing ? " (refreshing…)" : ""}
               </p>
             )}
             <button onClick={() => loadPatterns(facilityId, patScope, true)} className="ml-auto text-xs font-medium text-ghaf-700 hover:underline">Recompute</button>
           </div>
           {patterns?.warming && (
-            <div className="gh-card p-6 text-center text-sm text-slate-600">Analysing 12 months of claims and remittances… (about 30 s, first load only)</div>
+            <div className="gh-card p-6 text-center text-sm text-slate-600">Analysing the claims and remittances for this period… (about 1 minute, first load of a period only)</div>
           )}
           {patterns?.error && !patterns?.warming && <div className="rounded-lg bg-red-50 p-3 text-sm text-red-700">{patterns.error}</div>}
           {patterns && !patterns.warming && patterns.cards?.length === 0 && !patterns.error && (
@@ -381,8 +408,9 @@ export default function Calibration({ onPrepareResubmission: onPrepareProp } = {
             {(patterns?.cards || []).map(c => <PatternCard key={c.id} c={c} onPrepareResubmission={onPrepareResubmission} />)}
           </div>
           <p className="text-xs text-slate-500">
-            Facts come from RAs (latest submission per claim, RA rows de-duplicated); "denied" = denied at first RA, "still unpaid" = net minus all RA payments.
-            Resubmission % = lines resubmitted after their first RA that got an RA back and were paid in full. Cause and action are interpretation.
+            Dashboard basis: claims treated in the period; "denied" = still denied after resubmissions (Final Rejection + Resub Rejected), spread over the
+            claim's denied lines by their latest denial code; every % is denied AED ÷ remitted AED. Resubmission % = AED recovered of the AED denied at the
+            first RA, on lines resubmitted and answered. Cause and action are interpretation.
           </p>
         </div>
       )}
@@ -563,8 +591,9 @@ export default function Calibration({ onPrepareResubmission: onPrepareProp } = {
                     <th className="px-3 py-2 text-right font-semibold text-slate-600">With RA</th>
                     <th className="px-3 py-2 text-right font-semibold text-slate-600">Denied</th>
                     <th className="px-3 py-2 text-right font-semibold text-slate-600">Paid</th>
-                    <th className="px-3 py-2 text-left font-semibold text-slate-600">Precision</th>
+                    <th className="px-3 py-2 text-left font-semibold text-slate-600">Precision (AED)</th>
                     <th className="px-3 py-2 text-right font-semibold text-slate-600">AED Denied</th>
+                    <th className="px-3 py-2 text-right font-semibold text-slate-600">AED Remitted</th>
                     <th className="px-3 py-2 text-left font-semibold text-slate-600">Suggest</th>
                   </tr>
                 </thead>
@@ -583,6 +612,7 @@ export default function Calibration({ onPrepareResubmission: onPrepareProp } = {
                       <td className="px-3 py-2 text-right text-emerald-700">{r.paid}</td>
                       <td className="px-3 py-2"><PrecisionBar pct={r.precision_pct} /></td>
                       <td className="px-3 py-2 text-right text-slate-700">{fmt(r.total_denial_amount)}</td>
+                      <td className="px-3 py-2 text-right text-slate-500">{fmt(r.remitted_amount)}</td>
                       <td className="px-3 py-2">
                         {r.suggested_severity ? (
                           <span className={`gh-chip font-bold ${SEV_STYLE[r.suggested_severity]}`}>
@@ -598,8 +628,8 @@ export default function Calibration({ onPrepareResubmission: onPrepareProp } = {
           )}
           <div className="border-t border-slate-100 bg-slate-50 px-4 py-2">
             <p className="text-xs text-slate-500">
-              <strong>Precision</strong> = denied ÷ (denied + paid) among claims with a known RA outcome.
-              Rules with precision ≥ 70% and ≥ 3 denials are suggested for upgrade to BLOCK.
+              <strong>Precision</strong> = denied AED after resubmissions ÷ remitted AED of the claims the rule flagged
+              (claims treated in the period, Dashboard basis). Rules with precision ≥ 70% and ≥ 3 denied claims are suggested for upgrade to BLOCK.
             </p>
           </div>
         </div>
@@ -924,10 +954,10 @@ export default function Calibration({ onPrepareResubmission: onPrepareProp } = {
                   <tr>
                     <th className="px-3 py-2 text-left font-semibold text-slate-600">Denial Code</th>
                     <th className="px-3 py-2 text-left font-semibold text-slate-600">Description</th>
-                    <th className="px-3 py-2 text-left font-semibold text-slate-600">Type</th>
-                    <th className="px-3 py-2 text-right font-semibold text-slate-600">Occurrences</th>
-                    <th className="px-3 py-2 text-right font-semibold text-slate-600">Claims</th>
                     <th className="px-3 py-2 text-right font-semibold text-slate-600">AED Denied</th>
+                    <th className="px-3 py-2 text-right font-semibold text-slate-600">Share (AED)</th>
+                    <th className="px-3 py-2 text-right font-semibold text-slate-600">Lines</th>
+                    <th className="px-3 py-2 text-right font-semibold text-slate-600">Claims</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
@@ -939,12 +969,10 @@ export default function Calibration({ onPrepareResubmission: onPrepareProp } = {
                       <td className="px-3 py-2 text-slate-700 max-w-sm" title={d.denial_description}>
                         {d.denial_description || "—"}
                       </td>
-                      <td className="px-3 py-2 text-slate-500 text-xs">{d.denial_type || "—"}</td>
-                      <td className="px-3 py-2 text-right font-medium text-slate-800">{d.occurrences}</td>
-                      <td className="px-3 py-2 text-right text-slate-700">{d.claims_affected}</td>
-                      <td className="px-3 py-2 text-right font-semibold text-red-700">
-                        {fmt(d.total_denied_amount)}
-                      </td>
+                      <td className="px-3 py-2 text-right font-semibold text-red-700">{fmt(d.total_denied_amount)}</td>
+                      <td className="px-3 py-2 text-right text-slate-700">{d.share_pct != null ? `${d.share_pct}%` : "—"}</td>
+                      <td className="px-3 py-2 text-right text-slate-600">{d.occurrences}</td>
+                      <td className="px-3 py-2 text-right text-slate-600">{d.claims_affected}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -953,8 +981,8 @@ export default function Calibration({ onPrepareResubmission: onPrepareProp } = {
           )}
           <div className="border-t border-slate-100 bg-slate-50 px-4 py-2">
             <p className="text-xs text-slate-500">
-              Denial codes from RemittanceAdvice activity details. Use these to identify
-              payer-specific patterns and cross-train your billing team.
+              Claims treated in the period, still denied after resubmissions, ranked by AED — the same figures as the
+              Denial trends codes table and the Dashboard. Use these to cross-train the billing team.
             </p>
           </div>
         </div>

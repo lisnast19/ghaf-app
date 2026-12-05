@@ -20,6 +20,7 @@ Exposes:
 from __future__ import annotations
 
 import functools
+from datetime import date
 import time
 from typing import List, Optional
 
@@ -35,18 +36,16 @@ _CACHE: dict = {}
 TTL = 900   # 15 min: these read every scrub finding and RA of the facility (5–9 s each)
 
 
-# Final-denied definition (same as services/denial_patterns.py): latest submission per claim; RA rows de-duplicated
-# (the same RA can be stored twice); paid = least(greatest(sum paid, 0), net); denied = net - paid; the 21-day
+# Final-denied definition for the resubmission worklists: latest submission per claim; every RA row counts (never
+# de-duplicate: ra_file_id is reused across a claim's RAs); paid = least(greatest(sum paid, 0), net); denied = net - paid; the 21-day
 # window runs from the LATEST RA per claim.
 FINAL_CTE = """
     fd_c AS (SELECT DISTINCT ON (facility_id, claim_id) id, facility_id, claim_id, raw_xml_id,
                     COALESCE(net_amount, 0) AS net, gross_amount
              FROM claims WHERE facility_id = :fid
              ORDER BY facility_id, claim_id, submission_date DESC NULLS LAST, id DESC),
-    fd_r AS (SELECT DISTINCT ON (r.facility_id, r.claim_id, r.ra_file_id, r.net_amount, r.paid_amount, r.denial_amount)
-                    r.id, r.facility_id, r.claim_id, r.remittance_date, COALESCE(r.paid_amount, 0) AS paid
-             FROM remittances r WHERE r.facility_id = :fid
-             ORDER BY r.facility_id, r.claim_id, r.ra_file_id, r.net_amount, r.paid_amount, r.denial_amount, r.id),
+    fd_r AS (SELECT r.id, r.facility_id, r.claim_id, r.remittance_date, COALESCE(r.paid_amount, 0) AS paid
+             FROM remittances r WHERE r.facility_id = :fid),
     fd_g AS (SELECT facility_id, claim_id, sum(paid) AS paid, max(remittance_date) AS last_ra, array_agg(id) AS ra_ids
              FROM fd_r GROUP BY 1, 2),
     fd AS (SELECT c.facility_id, c.claim_id, c.raw_xml_id, c.net, c.gross_amount, g.last_ra, g.ra_ids,
@@ -88,6 +87,8 @@ def refresh_cache(facility_id: int, _: User = Depends(get_current_user)):
 @_cached
 def get_rule_stats(
     facility_id: int,
+    date_from: Optional[date] = None,
+    date_to: Optional[date] = None,
     db: Session = Depends(get_db),
     _: User = Depends(get_current_user),
 ):
@@ -98,14 +99,19 @@ def get_rule_stats(
     - with_ra: claims that have a corresponding RA (outcome known)
     - denied: of those, how many were denied (denial_amount > 0)
     - paid: of those, how many were paid in full
-    - precision_pct: denied / (denied + paid) * 100  [null if no RA yet]
+    - precision_pct: denied AED after resubmissions / remitted AED of the flagged claims (Dashboard basis)
     - total_denial_amount: sum of denial_amount across denied claims
     - suggested_severity: rule's current severity vs. suggested
     """
+    # Dashboard basis: claims treated in the period (original treatment date, default Last 12 months);
+    # precision = denied AED after resubmissions / remitted AED of the claims the rule flagged.
+    from . import denial_trends as dt
+    from ..services import claim_cycle
+    claim_cycle.ensure(db)
+    d0, d1 = dt._period(date_from, date_to)
     rows = db.execute(
         text("""
-        WITH """ + FINAL_CTE + """,
-        scrub_claims AS (
+        WITH scrub_claims AS (
             -- One row per (rule_id, claim) — deduplicate multiple findings per claim
             SELECT DISTINCT
                 f.rule_id,
@@ -124,13 +130,13 @@ def get_rule_stats(
                 sc.rule_id,
                 sc.current_severity,
                 sc.claim_id,
-                r.denial_amount,
-                r.paid_amount,
-                r.gross_amount
+                CASE WHEN o.remitted THEN o.denied END AS denial_amount,
+                CASE WHEN o.remitted THEN o.net END    AS remitted_net
             FROM scrub_claims sc
-            LEFT JOIN fd r
-                   ON r.claim_id    = sc.claim_id
-                  AND r.facility_id = sc.facility_id
+            JOIN claim_outcome(current_date) o
+                   ON o.claim_id::text = sc.claim_id::text
+                  AND o.facility_id = sc.facility_id
+            WHERE o.enc0 >= :d0 AND o.enc0 < :d1
         )
         SELECT
             rule_id,
@@ -138,19 +144,19 @@ def get_rule_stats(
             COUNT(*)                                                              AS total_triggers,
             COUNT(DISTINCT claim_id)                                              AS claims_affected,
             COUNT(*)        FILTER (WHERE denial_amount IS NOT NULL)              AS with_ra,
-            COUNT(*)        FILTER (WHERE denial_amount > 0)                      AS denied,
-            COUNT(*)        FILTER (WHERE denial_amount IS NOT NULL AND denial_amount = 0) AS paid,
+            COUNT(*)        FILTER (WHERE denial_amount > 0.01)                   AS denied,
+            COUNT(*)        FILTER (WHERE denial_amount IS NOT NULL AND denial_amount <= 0.01) AS paid,
             COUNT(*)        FILTER (WHERE denial_amount IS NULL)                  AS no_ra_yet,
             ROUND(
-                COUNT(*) FILTER (WHERE denial_amount > 0)::numeric /
-                NULLIF(COUNT(*) FILTER (WHERE denial_amount IS NOT NULL), 0) * 100
+                COALESCE(SUM(denial_amount), 0)::numeric / NULLIF(SUM(remitted_net), 0) * 100
             , 1)                                                                  AS precision_pct,
+            COALESCE(SUM(remitted_net), 0)                                        AS remitted_amount,
             COALESCE(SUM(denial_amount) FILTER (WHERE denial_amount > 0), 0)     AS total_denial_amount
         FROM outcomes
         GROUP BY rule_id, current_severity
-        ORDER BY denied DESC, precision_pct DESC NULLS LAST
+        ORDER BY total_denial_amount DESC, precision_pct DESC NULLS LAST
         """),
-        {"fid": facility_id},
+        {"fid": facility_id, "d0": d0, "d1": d1},
     ).mappings().all()
 
     result = []
@@ -174,6 +180,7 @@ def get_rule_stats(
             "no_ra_yet":          r["no_ra_yet"],
             "precision_pct":      prec,
             "total_denial_amount": float(r["total_denial_amount"]),
+            "remitted_amount":    float(r["remitted_amount"]),
             "suggested_severity": suggested,
         })
     return result
@@ -638,47 +645,28 @@ def get_resubmission_files(
 # Top denial codes from RA
 # ---------------------------------------------------------------------------
 @router.get("/denial-codes")
-@_cached
 def get_denial_codes(
     facility_id: int,
     limit: int = 30,
+    date_from: Optional[date] = None,
+    date_to: Optional[date] = None,
     db: Session = Depends(get_db),
     _: User = Depends(get_current_user),
 ):
-    """Top denial codes from RemittanceAdvice activity details for this facility."""
-    rows = db.execute(
-        text("""
-        SELECT
-            rad.denial_code,
-            rad.denial_description,
-            rad.denial_type,
-            COUNT(*)                       AS occurrences,
-            COUNT(DISTINCT r.claim_id)     AS claims_affected,
-            SUM(rad.gross - rad.paid_amount) FILTER (WHERE rad.gross IS NOT NULL)
-                                           AS total_denied_amount
-        FROM remittance_activity_details rad
-        JOIN remittances r ON r.id = rad.remittance_id_fk
-        WHERE r.facility_id     = :fid
-          AND rad.denial_code  IS NOT NULL
-          AND rad.denial_code  != ''
-        GROUP BY rad.denial_code, rad.denial_description, rad.denial_type
-        ORDER BY occurrences DESC
-        LIMIT :lim
-        """),
-        {"fid": facility_id, "lim": min(limit, 100)},
-    ).mappings().all()
-
-    return [
-        {
-            "denial_code":        r["denial_code"],
-            "denial_description": r["denial_description"],
-            "denial_type":        r["denial_type"],
-            "occurrences":        r["occurrences"],
-            "claims_affected":    r["claims_affected"],
-            "total_denied_amount": float(r["total_denied_amount"]) if r["total_denied_amount"] else 0,
-        }
-        for r in rows
-    ]
+    """Denial codes for the Dashboard period (original treatment date, default Last 12 months): denied after
+    resubmissions, ranked by AED - the same figures as the Denial trends codes table."""
+    from . import denial_trends as dt
+    from ..services.denial_codes import denial_description
+    d0, d1 = dt._period(date_from, date_to)
+    agg: dict = {}
+    for r in dt._aggregate(db, facility_id, None, d0, d1):
+        a = agg.setdefault(r["code"], {"amt": 0.0, "lines": 0, "claims": 0, "descr": r["descr"]})
+        a["amt"] += r["amount"]; a["lines"] += r["lines"]; a["claims"] += r["claims"]
+    tot = sum(a["amt"] for a in agg.values()) or 1
+    rows = sorted(agg.items(), key=lambda kv: -kv[1]["amt"])[:min(limit, 100)]
+    return [{"denial_code": c, "denial_description": denial_description(c, a["descr"]), "denial_type": None,
+             "occurrences": a["lines"], "claims_affected": a["claims"], "total_denied_amount": round(a["amt"], 2),
+             "share_pct": round(100 * a["amt"] / tot, 1)} for c, a in rows]
 
 
 # ---------------------------------------------------------------------------
@@ -698,6 +686,8 @@ def _stopped() -> set:
 def get_denial_patterns(
     facility_id: Optional[int] = None,
     refresh: bool = False,
+    date_from: Optional[date] = None,
+    date_to: Optional[date] = None,
     _: User = Depends(get_current_user),
 ):
     """Pattern cards for one facility (or all active, non-stopped facilities when facility_id is omitted).
@@ -706,7 +696,9 @@ def get_denial_patterns(
     from ..services import denial_patterns as dp
     from ..services.payer_names import payer_name
 
-    data, busy, err = dp.get_data(SessionLocal, force=refresh)
+    import datetime as _dt
+    data, busy, err = dp.get_data(SessionLocal, force=refresh, d0=date_from,
+                                  d1=(date_to + _dt.timedelta(days=1)) if date_to else None)
     if data is None:
         return {"warming": True, "error": err, "cards": []}
     out = dp.build(data, facility_id, _stopped(), lambda p: payer_name(p) or p)

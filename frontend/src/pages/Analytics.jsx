@@ -19,7 +19,7 @@ const REPORTS = [
   {
     key: "denial-analysis",
     label: "Denial Analysis",
-    description: "Denial breakdown by payer & code",
+    description: "Denied after resubmissions by payer & code, with denial % of remitted per payer (same as the Dashboard)",
     icon: "🚫",
   },
   {

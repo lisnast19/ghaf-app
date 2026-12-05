@@ -274,7 +274,7 @@ export default function FilterBar({ filters, onChange }) {
       <div className="mt-3 flex items-center justify-between">
         <p className="text-xs text-slate-600">
           {filters.date_field === "remittance_date"
-            ? "Filtering by remittance transaction date"
+            ? "Remittance transaction date (DHPO posted date) applies to the Remittance Activity reports only; all other reports use treatment date"
             : "Filtering by treatment date"}
           {selectedFacilityIds.length > 0 && (
             <span className="ml-2 text-ghaf-600 font-medium">

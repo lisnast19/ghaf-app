@@ -17,7 +17,7 @@ All endpoints accept:
 
 date_field controls whether date_from/date_to filter on:
   - encounter_start  (treatment date, the default)
-  - remittance_date  (RA transaction date)
+  - remittance_date  (DHPO transaction / posted date of the RA file; the settlement date inside the RA stays a column)
 """
 from __future__ import annotations
 
@@ -411,6 +411,17 @@ def _claim_gateway(source_channel: Optional[str], sender_id: Optional[str] = Non
     return source_channel or "Unknown"
 
 
+def _posted_ids(date_from, date_to):
+    """raw_xml_store ids of RA files whose DHPO TransactionDate (posted date) is in the range - the
+    "Remittance Transaction Date" search criterion. (The settlement date inside the RA stays as a column.)"""
+    from sqlalchemy import select as _select
+    q = _select(RawXmlStore.id)
+    if date_from:
+        q = q.where(RawXmlStore.submission_date >= date_from)
+    if date_to:
+        q = q.where(RawXmlStore.submission_date <= date_to)
+    return q
+
 def _apply_filters(q, facility_id, payer_id, encounter_type,
                    date_from, date_to,
                    date_field: str = "treatment_date",
@@ -434,10 +445,8 @@ def _apply_filters(q, facility_id, payer_id, encounter_type,
         q = q.filter(Claim.encounter_type == encounter_type)
 
     if date_field == "remittance_date" and rem_model is not None:
-        if date_from:
-            q = q.filter(rem_model.remittance_date >= date_from)
-        if date_to:
-            q = q.filter(rem_model.remittance_date <= date_to)
+        if date_from or date_to:   # DHPO transaction (posted) date of the RA file
+            q = q.filter(rem_model.raw_xml_id.in_(_posted_ids(date_from, date_to)))
     else:
         # Default: filter on treatment date (encounter_start)
         if date_from:
@@ -540,6 +549,7 @@ def _build_diagnosis_map(db, claim_ids_by_facility: dict) -> dict:
 def _build_claim_summary(db, facility_id, payer_id, encounter_type,
                          date_from, date_to, date_field,
                       facility_ids=None):
+    date_field = "treatment_date"   # only the Remittance Activity reports use the DHPO transaction date
     # fac_map: id → (facility_name, license_id)  — used for receiver fallback
     fac_map = {f.id: (f.facility_name, f.license_id) for f in db.query(Facility).all()}
 
@@ -934,6 +944,7 @@ CLAIM_ACTIVITY_COLS = [
 def _build_claim_activity(db, facility_id, payer_id, encounter_type,
                           date_from, date_to, date_field,
                       facility_ids=None):
+    date_field = "treatment_date"   # only the Remittance Activity reports use the DHPO transaction date
     fac_map = {f.id: (f.facility_name, f.license_id) for f in db.query(Facility).all()}
 
     # Payment status / denial / rejection are per ACTIVITY, taken from the
@@ -1077,67 +1088,88 @@ DENIAL_COLS = [
 # Final-denied per claim (same definition as the Dashboard / Claim Cycle): latest submission per claim; RA rows
 # de-duplicated on (facility, claim, RA file, net, paid, denied); paid = sum capped at net; denied = net - paid for
 # claims with an RA. Each denied claim is coded with its latest non-empty RA denial code.
+# Shared calculation (Dashboard, Denial trends, portal): claims with at least one RA; denied = still denied after
+# resubmissions (Final Rejection + Resub Rejected, claim_outcome), spread over each claim's denied service lines by
+# their latest denial code. RAs are never de-duplicated (ra_file_id is reused across a claim's RAs).
 _DENIAL_ANALYSIS_SQL = """
-WITH c AS (
-  SELECT DISTINCT ON (facility_id, claim_id) facility_id, claim_id, coalesce(net_amount, 0) net,
-         receiver_id, payer_id, payer_name
-  FROM claims WHERE {where}
-  ORDER BY facility_id, claim_id, submission_date DESC NULLS LAST, id DESC),
-ra AS (
-  SELECT DISTINCT ON (r.facility_id, r.claim_id, r.ra_file_id, r.net_amount, r.paid_amount, r.denial_amount)
-         r.id, r.facility_id, r.claim_id, coalesce(r.paid_amount, 0) paid, r.remittance_date,
-         nullif(r.denial_code, '') dcode, r.denial_description ddesc
-  FROM remittances r JOIN c USING (facility_id, claim_id)
-  ORDER BY r.facility_id, r.claim_id, r.ra_file_id, r.net_amount, r.paid_amount, r.denial_amount, r.id DESC),
-p AS (
-  SELECT facility_id, claim_id, sum(paid) paid, max(remittance_date) last_ra,
-         (array_agg(dcode ORDER BY remittance_date DESC, id DESC) FILTER (WHERE dcode IS NOT NULL))[1] dcode,
-         (array_agg(ddesc ORDER BY remittance_date DESC, id DESC) FILTER (WHERE dcode IS NOT NULL))[1] ddesc
-  FROM ra GROUP BY 1, 2)
-SELECT c.facility_id, c.receiver_id, c.payer_id, c.payer_name, p.dcode, p.ddesc, p.last_ra,
-       c.net - least(greatest(p.paid, 0), c.net) denied
-FROM c JOIN p USING (facility_id, claim_id)
-WHERE c.net - least(greatest(p.paid, 0), c.net) > 0.005
+WITH o AS (
+  SELECT o.lid cid, o.facility_id, o.claim_id, o.denied, o.net, o.last_ra,
+         c.receiver_id, c.payer_id, c.payer_name
+  FROM claim_outcome(current_date) o JOIN claims c ON c.id = o.lid
+  WHERE o.remitted AND {where}),
+cdw AS (SELECT * FROM o WHERE denied > 0.01),
+ra AS (SELECT r.id, r.facility_id, r.claim_id, r.remittance_date FROM remittances r JOIN cdw USING (facility_id, claim_id)),
+ln AS (
+  SELECT cdw.cid, ad.activity_id, max(coalesce(ad.net, ad.gross, 0)) net, sum(coalesce(ad.paid_amount, 0)) paid,
+         (array_agg(nullif(ad.denial_code, '') ORDER BY ra.remittance_date DESC, ra.id DESC)
+            FILTER (WHERE nullif(ad.denial_code, '') IS NOT NULL))[1] code,
+         (array_agg(ad.denial_description ORDER BY ra.remittance_date DESC, ra.id DESC)
+            FILTER (WHERE nullif(ad.denial_code, '') IS NOT NULL))[1] descr
+  FROM cdw JOIN ra USING (facility_id, claim_id)
+  JOIN remittance_activity_details ad ON ad.remittance_id_fk = ra.id
+  GROUP BY 1, 2),
+lu AS (SELECT cid, code, descr, greatest(net - paid, 0) un FROM ln WHERE code IS NOT NULL),
+s AS (SELECT cid, sum(un) tot, count(*) n FROM lu GROUP BY 1),
+coded AS (
+  SELECT cdw.cid, lu.code, max(lu.descr) descr,
+         sum(CASE WHEN s.tot > 0.01 THEN lu.un * cdw.denied / s.tot ELSE cdw.denied / s.n END) amt
+  FROM cdw JOIN lu USING (cid) JOIN s USING (cid) GROUP BY 1, 2),
+uncoded AS (   -- denied claims with no coded line keep their amount under "No code"
+  SELECT cdw.cid, NULL::text code, NULL::text descr, cdw.denied amt FROM cdw WHERE NOT EXISTS (SELECT 1 FROM lu WHERE lu.cid = cdw.cid))
+SELECT 'D' kind, o.facility_id, o.receiver_id, o.payer_id, o.payer_name, x.code dcode, x.descr ddesc,
+       count(*) n, sum(x.amt) amt
+FROM (SELECT * FROM coded UNION ALL SELECT * FROM uncoded) x JOIN o USING (cid)
+GROUP BY 2, 3, 4, 5, 6, 7
+UNION ALL
+SELECT 'R', facility_id, receiver_id, payer_id, max(payer_name), NULL, NULL, count(*), sum(net)
+FROM o GROUP BY 2, 3, 4
 """
 
 
 def _build_denial_analysis(db, facility_id, payer_id, encounter_type,
                            date_from, date_to, date_field,
                       facility_ids=None):
+    date_field = "treatment_date"   # only the Remittance Activity reports use the DHPO transaction date
     fac_map = {f.id: f.facility_name for f in db.query(Facility).all()}
 
-    conds, params = ["facility_id NOT IN (SELECT id FROM facilities WHERE facility_code = 'GHAF-001')"], {}
+    from ..services import claim_cycle
+    claim_cycle.ensure(db)
+    conds, params = ["o.facility_id NOT IN (SELECT id FROM facilities WHERE facility_code = 'GHAF-001')"], {}
     _fids = [int(x) for x in (facility_ids or "").split(',') if x.strip().isdigit()]
     if _fids:
-        conds.append("facility_id = ANY(:fids)"); params["fids"] = _fids
+        conds.append("o.facility_id = ANY(:fids)"); params["fids"] = _fids
     elif facility_id:
-        conds.append("facility_id = :fid"); params["fid"] = facility_id
+        conds.append("o.facility_id = :fid"); params["fid"] = facility_id
     if payer_id:
-        conds.append("payer_id = :pid"); params["pid"] = payer_id
+        conds.append("c.payer_id = :pid"); params["pid"] = payer_id
     if encounter_type:
-        conds.append("encounter_type = :et"); params["et"] = encounter_type
-    if date_field != "remittance_date":
-        if date_from:
-            conds.append("encounter_start::date >= :d0"); params["d0"] = date_from
-        if date_to:
-            conds.append("encounter_start::date <= :d1"); params["d1"] = date_to
-    claim_rows = db.execute(text(_DENIAL_ANALYSIS_SQL.format(where=" AND ".join(conds))), params).mappings().all()
+        conds.append("c.encounter_type = :et"); params["et"] = encounter_type
+    # default: original treatment date; remittance option = DHPO transaction (posted) date of the claim's latest RA file
+    dcol = ("(SELECT max(x.submission_date) FROM remittances r JOIN raw_xml_store x ON x.id = r.raw_xml_id "
+            "WHERE r.facility_id = o.facility_id AND r.claim_id = o.claim_id)") if date_field == "remittance_date" else "o.enc0::date"
+    if date_from:
+        conds.append(f"{dcol} >= :d0"); params["d0"] = date_from
+    if date_to:
+        conds.append(f"{dcol} <= :d1"); params["d1"] = date_to
+    res = db.execute(text(_DENIAL_ANALYSIS_SQL.format(where=" AND ".join(conds))), params).mappings().all()
 
     groups: dict = {}
-    for r in claim_rows:
-        if date_field == "remittance_date":   # by the claim's latest RA date
-            d = r["last_ra"].date() if hasattr(r["last_ra"], "date") else r["last_ra"]
-            if (date_from and (d is None or d < date_from)) or (date_to and (d is None or d > date_to)):
-                continue
-        key = (r["facility_id"], _derive_receiver_id(r["receiver_id"], r["payer_id"]), r["payer_id"],
-               r["dcode"] or "", )
+    remitted: dict = {}
+    for r in res:
+        rk = (r["facility_id"], _derive_receiver_id(r["receiver_id"], r["payer_id"]), r["payer_id"])
+        if r["kind"] == "R":
+            remitted[rk] = remitted.get(rk, 0.0) + float(r["amt"] or 0)
+            remitted.setdefault(("name",) + rk, r["payer_name"])
+            continue
+        key = rk + (r["dcode"] or "",)
         g = groups.setdefault(key, {"payer_name": r["payer_name"], "ddesc": r["ddesc"], "n": 0, "denied": 0.0})
-        g["n"] += 1; g["denied"] += float(r["denied"])
+        g["n"] += int(r["n"]); g["denied"] += float(r["amt"] or 0)
 
     class _R:  # row shape used by the writer below
         def __init__(self, k, v):
             (self.facility_id, self.receiver_id, self.payer_id, self.denial_code) = k
-            self.payer_name, self.denial_description = v["payer_name"], v["ddesc"]
+            self.payer_name = v["payer_name"]
+            self.denial_description = v["ddesc"] or ("No denial code on the lines" if not self.denial_code else "")
             self.claim_count, self.total_denied = v["n"], round(v["denied"], 2)
     rows = sorted((_R(k, v) for k, v in groups.items()), key=lambda r: (r.receiver_id or "", -r.total_denied))
     grand_total = sum(float(r.total_denied or 0) for r in rows)
@@ -1163,6 +1195,32 @@ def _build_denial_analysis(db, facility_id, payer_id, encounter_type,
         ], alt=(row_idx % 2 == 0))
 
     _auto_width(ws, DENIAL_COLS)
+
+    # Denial % of remitted per payer (same as the Dashboard: denied after resubmissions / remitted amount)
+    ws2 = wb.create_sheet("Denial rate by payer")
+    cols2 = ["Facility Name", "Receiver ID", "Payer ID", "Payer Name", "Remitted (AED)", "Denied (AED)", "Denial % of remitted"]
+    _write_headers(ws2, cols2)
+    den_by = {}
+    for r in rows:
+        k = (r.facility_id, r.receiver_id, r.payer_id)
+        den_by[k] = den_by.get(k, 0.0) + float(r.total_denied or 0)
+    keys = sorted((k for k in remitted if k[0] != "name"), key=lambda k: -den_by.get(k, 0.0))
+    ri = 2
+    for k in keys:
+        rem = remitted[k]; den = den_by.get(k, 0.0)
+        _write_row(ws2, ri, [fac_map.get(k[0], ""), k[1] or "", k[2], remitted.get(("name",) + k) or "",
+                             round(rem, 2), round(den, 2), round(100 * den / rem, 2) if rem > 0.005 else 0],
+                   alt=(ri % 2 == 0)); ri += 1
+    trem = sum(remitted[k] for k in keys); tden = sum(den_by.get(k, 0.0) for k in keys)
+    _write_row(ws2, ri, ["Total", "", "", "", round(trem, 2), round(tden, 2), round(100 * tden / trem, 2) if trem else 0])
+    _auto_width(ws2, cols2)
+    ws3 = wb.create_sheet("About")
+    for line in ["Denied = still denied after resubmissions (Final Rejection + Resub Rejected) - the Dashboard's figure.",
+                 "Each claim's denied amount is spread over its denied service lines by their latest denial code; a claim can appear under several codes (Claim Count counts it under each).",
+                 "Remitted = net of claims with at least one RA. Denial % = denied AED / remitted AED.",
+                 "Dates: original treatment date by default (Remittance Transaction Date option = DHPO posted date of the claim's latest RA file)."]:
+        ws3.append([line])
+    ws3.column_dimensions["A"].width = 120
     ts = datetime.now().strftime("%Y%m%d_%H%M")
     return wb, f"DenialAnalysis_{ts}.xlsx", len(rows)
 
@@ -1212,6 +1270,7 @@ def _build_resubmission_aging(db, facility_id, payer_id, encounter_type,
                               date_from, date_to, date_field,
                               unsettled_only: bool = True,
                       facility_ids=None):
+    date_field = "treatment_date"   # only the Remittance Activity reports use the DHPO transaction date
     fac_map = {f.id: f.facility_name for f in db.query(Facility).all()}
     today   = date.today()
 
@@ -1605,6 +1664,7 @@ DENIAL_QUERY_COLS = [
 def _build_denial_query(db, facility_id, payer_id, encounter_type,
                         date_from, date_to, date_field,
                       facility_ids=None):
+    date_field = "treatment_date"   # only the Remittance Activity reports use the DHPO transaction date
     fac_map = {f.id: (f.facility_name, f.license_id) for f in db.query(Facility).all()}
 
     first_cpt_sq = (
@@ -1647,10 +1707,8 @@ def _build_denial_query(db, facility_id, payer_id, encounter_type,
         if date_to:
             q = q.filter(cast(Claim.encounter_start, Date) <= date_to)
     else:
-        if date_from:
-            q = q.filter(Remittance.remittance_date >= date_from)
-        if date_to:
-            q = q.filter(Remittance.remittance_date <= date_to)
+        if date_from or date_to:   # DHPO transaction (posted) date of the RA file
+            q = q.filter(Remittance.raw_xml_id.in_(_posted_ids(date_from, date_to)))
 
     rows = q.order_by(Remittance.remittance_date.desc(), Claim.claim_id).all()
 
@@ -2145,6 +2203,7 @@ REMITTANCE_ACTIVITY_V2_COLS = [
 def _build_claim_summary_v2(db, facility_id, payer_id, encounter_type,
                              date_from, date_to, date_field,
                              facility_ids=None):
+    date_field = "treatment_date"   # only the Remittance Activity reports use the DHPO transaction date
     from collections import defaultdict as _dd
     from datetime import date as _date
 
@@ -2175,10 +2234,8 @@ def _build_claim_summary_v2(db, facility_id, payer_id, encounter_type,
         _scope_q = db.query(
             Remittance.facility_id.label("fid"), Remittance.claim_id.label("cid"),
         ).filter(_sq_rem_fac)
-        if date_from:
-            _scope_q = _scope_q.filter(Remittance.remittance_date >= date_from)
-        if date_to:
-            _scope_q = _scope_q.filter(Remittance.remittance_date <= date_to)
+        if date_from or date_to:   # DHPO transaction (posted) date of the RA file
+            _scope_q = _scope_q.filter(Remittance.raw_xml_id.in_(_posted_ids(date_from, date_to)))
     else:
         # Range on the raw column (no cast) so the encounter_start index can be used
         if date_from:
@@ -2618,6 +2675,7 @@ def export_claim_summary_v2(
 def _build_claim_activity_v2(db, facility_id, payer_id, encounter_type,
                               date_from, date_to, date_field,
                               facility_ids=None):
+    date_field = "treatment_date"   # only the Remittance Activity reports use the DHPO transaction date
     fac_map = {f.id: (f.facility_name, f.license_id) for f in db.query(Facility).all()}
 
     # ── Ranked remittances per claim (mirrors ClaimSummaryV2 approach) ─────────
@@ -2854,6 +2912,7 @@ RESUB_WINDOW_DAYS = 21  # DHA: resubmission must be posted within 21 days of the
 def _build_claim_cycle_v2(db, facility_id, payer_id, encounter_type,
                            date_from, date_to, date_field,
                            facility_ids=None):
+    date_field = "treatment_date"   # only the Remittance Activity reports use the DHPO transaction date
     from sqlalchemy import text as _text
 
     fac_map = {f.id: (f.facility_name, f.license_id) for f in db.query(Facility).all()}
@@ -4793,6 +4852,7 @@ def _build_denial_scrub_report(
     Columns: RA fields + Activity line + Scrub findings (claim-level) +
              Resubmission Action (internal) + Reappeal Comment (TPA text).
     """
+    date_field = "treatment_date"   # only the Remittance Activity reports use the DHPO transaction date
     from sqlalchemy import text as _text
 
     fac_map = {f.id: f.facility_name for f in db.query(Facility).all()}
@@ -4827,12 +4887,12 @@ def _build_denial_scrub_report(
         if date_to:
             scope_clauses.append("DATE(c.encounter_start) <= :date_to")
             params["date_to"] = str(date_to)
-    else:  # remittance_date
+    else:  # remittance_date = DHPO transaction (posted) date of the RA file
         if date_from:
-            scope_clauses.append("r.remittance_date >= :date_from")
+            scope_clauses.append("r.raw_xml_id IN (SELECT id FROM raw_xml_store WHERE submission_date >= :date_from)")
             params["date_from"] = str(date_from)
         if date_to:
-            scope_clauses.append("r.remittance_date <= :date_to")
+            scope_clauses.append("r.raw_xml_id IN (SELECT id FROM raw_xml_store WHERE submission_date <= :date_to)")
             params["date_to"] = str(date_to)
 
     scope_sql = " AND ".join(scope_clauses)

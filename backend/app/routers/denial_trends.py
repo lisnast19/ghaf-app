@@ -458,33 +458,46 @@ def export_xlsx(
 # ---------------------------------------------------------------------------
 # Drill-down: what is really behind one denial code
 # ---------------------------------------------------------------------------
-# Claims in the Dashboard period (original treatment date) that are still denied after resubmissions; each service
-# line once, taken from its latest RA (no double counting across a claim's RAs).
+# Same amounts as the codes table (_FINAL_SQL): claims in the Dashboard period (original treatment date) still
+# denied after resubmissions; each service line once = line net minus its payments across ALL RAs, coded with the
+# line's latest denial code, scaled so the claim's lines add up to the claim's denied (Final Rejection + Resub Rejected).
 _DRILL_SQL = """
-WITH oc AS (SELECT facility_id, claim_id FROM claim_outcome(current_date)
-            WHERE denied > 0.01 AND enc0 >= :since AND enc0 < :until {ofac}),
-x AS (
-SELECT DISTINCT ON (r.facility_id, r.claim_id, d.activity_id)
-       r.id rid, r.facility_id, f.facility_name, r.claim_id, r.remittance_date, r.tpa_comments,
-       upper(coalesce(nullif(c.receiver_id, ''), nullif(c.payer_id, ''), r.payer_id)) payer,
+WITH cdw AS (
+  SELECT o.lid cid, o.facility_id, o.claim_id, o.denied
+  FROM claim_outcome(current_date) o JOIN claims c ON c.id = o.lid
+  WHERE o.denied > 0.01 AND o.enc0 >= :since AND o.enc0 < :until
+    AND o.facility_id NOT IN (SELECT id FROM facilities WHERE facility_code = 'GHAF-001') {ofac} {payer}),
+ra AS (SELECT r.id, r.facility_id, r.claim_id, r.remittance_date, r.tpa_comments, r.payer_id
+       FROM remittances r JOIN cdw USING (facility_id, claim_id)),
+ln AS (
+  SELECT cdw.cid, ad.activity_id, max(coalesce(ad.net, ad.gross, 0)) net, sum(coalesce(ad.paid_amount, 0)) paid,
+         max(ad.activity_code) activity_code, max(ad.activity_type) activity_type,
+         (array_agg(nullif(ad.denial_code, '') ORDER BY ra.remittance_date DESC, ra.id DESC)
+            FILTER (WHERE nullif(ad.denial_code, '') IS NOT NULL))[1] code,
+         (array_agg(ra.id ORDER BY ra.remittance_date DESC, ra.id DESC)
+            FILTER (WHERE nullif(ad.denial_code, '') IS NOT NULL))[1] rid
+  FROM cdw JOIN ra USING (facility_id, claim_id)
+  JOIN remittance_activity_details ad ON ad.remittance_id_fk = ra.id
+  GROUP BY 1, 2),
+lu AS (SELECT *, greatest(net - paid, 0) un FROM ln WHERE code IS NOT NULL),
+s AS (SELECT cid, sum(un) tot, count(*) n FROM lu GROUP BY 1)
+SELECT lu.rid, cdw.facility_id, f.facility_name, cdw.claim_id, ra.remittance_date, ra.tpa_comments,
+       upper(coalesce(nullif(c.receiver_id, ''), nullif(c.payer_id, ''), ra.payer_id)) payer,
        c.payer_id ins, c.member_id, c.encounter_start::date enc,
-       d.activity_id, d.activity_code, d.activity_type, d.denial_code dc,
-       greatest(coalesce(d.net, d.gross, 0) - coalesce(d.paid_amount, 0), 0) amt,
+       lu.activity_id, lu.activity_code, lu.activity_type,
+       CASE WHEN s.tot > 0.01 THEN lu.un * cdw.denied / s.tot ELSE cdw.denied / s.n END amt,
        a.activity_description adesc,
        coalesce(nullif(a.clinician_id, ''), c.clinician_id) clin,
        c.clinician_name clin_name,
        (SELECT dx.diagnosis_code || coalesce(' ' || dx.diagnosis_description, '')
           FROM claim_diagnoses dx WHERE dx.claim_id_fk = c.id
           ORDER BY (dx.diagnosis_type = 'Primary') DESC, dx.sequence_no NULLS LAST LIMIT 1) dx
-FROM oc
-JOIN remittances r ON r.facility_id = oc.facility_id AND r.claim_id = oc.claim_id
-JOIN remittance_activity_details d ON d.remittance_id_fk = r.id
-JOIN facilities f ON f.id = r.facility_id AND f.facility_code <> 'GHAF-001'
-LEFT JOIN claims c ON c.facility_id = r.facility_id AND c.claim_id = r.claim_id AND c.resubmission_key = ''
-LEFT JOIN claim_activities a ON a.claim_id_fk = c.id AND a.activity_id = d.activity_id
-WHERE true {payer}
-ORDER BY r.facility_id, r.claim_id, d.activity_id, r.remittance_date DESC, r.id DESC)
-SELECT * FROM x WHERE dc = :code AND amt > 0.005
+FROM lu JOIN s USING (cid) JOIN cdw USING (cid)
+JOIN ra ON ra.id = lu.rid
+JOIN facilities f ON f.id = cdw.facility_id
+JOIN claims c ON c.id = cdw.cid
+LEFT JOIN claim_activities a ON a.claim_id_fk = c.id AND a.activity_id = lu.activity_id
+WHERE lu.code = :code
 LIMIT 50000
 """
 
@@ -493,7 +506,7 @@ _RATE_SQL = """
 SELECT d.activity_code act,
        split_part((SELECT dx.diagnosis_code FROM claim_diagnoses dx WHERE dx.claim_id_fk = c.id
                    ORDER BY (dx.diagnosis_type = 'Primary') DESC, dx.sequence_no NULLS LAST LIMIT 1), ' ', 1) dx,
-       count(*) n
+       count(*) n, sum(greatest(coalesce(d.net, d.gross, 0), 0)) amt
 FROM (SELECT facility_id, claim_id FROM claim_outcome(current_date)
       WHERE remitted AND enc0 >= :since AND enc0 < :until {ofac}) oc
 JOIN remittances r ON r.facility_id = oc.facility_id AND r.claim_id = oc.claim_id
@@ -516,13 +529,13 @@ def _patterns(db, rows, fid, payer, month, d0, d1, top_n=12):
     for r in rows:
         dxc = (r["dx"] or "—").split(" ", 1)[0]
         g[(r["activity_code"] or "—", dxc)].append(r)
-    total = len(rows)
+    total = sum(x["amt"] for x in rows) or 1
     top = sorted(g.items(), key=lambda kv: -sum(x["amt"] for x in kv[1]))[:top_n]
     since, until = _month_range(month, d0, d1)
     sql = _RATE_SQL.format(
         ofac="AND facility_id = :fid" if fid else "",
         payer="AND upper(coalesce(nullif(c.receiver_id, ''), nullif(c.payer_id, ''), r.payer_id)) = upper(:payer)" if payer else "")
-    billed = {(x.act, x.dx): x.n for x in db.execute(text(sql), {
+    billed = {(x.act, x.dx): (x.n, float(x.amt or 0)) for x in db.execute(text(sql), {
         "since": since, "until": until, "fid": fid, "payer": payer,
         "acts": list({k[0] for k, _ in top})})}
     out = []
@@ -533,17 +546,23 @@ def _patterns(db, rows, fid, payer, month, d0, d1, top_n=12):
         example = None
         if ex_theme:
             example = next((x["tpa_comments"] for x in rs if ex_theme[0][0] in x["themes"]), None)
-        n_b = billed.get((act, dxc))
+        n_b, a_b = billed.get((act, dxc), (None, 0.0))
+        amt = sum(x["amt"] for x in rs)
+        cl_amt = defaultdict(float)
+        for x in rs:
+            cl_amt[x["clin"]] += x["amt"]
+        clin = sorted(cl_amt.items(), key=lambda kv: -kv[1])[:1]
         out.append({
             "activity_code": act, "activity": rs[0]["adesc"], "diagnosis_code": dxc,
             "diagnosis": (rs[0]["dx"] or "").split(" ", 1)[1] if " " in (rs[0]["dx"] or "") else "",
             "lines": len(rs), "claims": len({x["rid"] for x in rs}),
-            "amount": round(sum(x["amt"] for x in rs), 2), "share_pct": round(100 * len(rs) / total, 1),
-            "remitted_lines": n_b, "denial_rate_pct": round(100 * len(rs) / n_b, 1) if n_b else None,
+            "amount": round(amt, 2), "share_pct": round(100 * amt / total, 1),
+            "remitted_lines": n_b, "remitted_amount": round(a_b, 2),
+            "denial_rate_pct": round(min(100.0, 100 * amt / a_b), 1) if a_b > 0.005 else None,
             "remark": (example or "")[:200] if example else None,
             "remark_lines": ex_theme[0][1] if ex_theme else 0,
             "clinician": clin[0][0] if clin else None,
-            "clinician_share_pct": round(100 * clin[0][1] / len(rs)) if clin else None,
+            "clinician_share_pct": round(100 * clin[0][1] / amt) if clin and amt > 0.005 else None,
         })
     return out
 
@@ -581,8 +600,8 @@ def _drill_rows(db, fid, payer, code, month, d0, d1):
     from ..services import claim_cycle
     claim_cycle.ensure(db)
     sql = _DRILL_SQL.format(
-        ofac="AND facility_id = :fid" if fid else "",
-        payer="AND upper(coalesce(nullif(c.receiver_id, ''), nullif(c.payer_id, ''), r.payer_id)) = upper(:payer)" if payer else "")
+        ofac="AND o.facility_id = :fid" if fid else "",
+        payer="AND upper(coalesce(nullif(c.receiver_id, ''), nullif(c.payer_id, ''))) = upper(:payer)" if payer else "")
     rows = [dict(r) for r in db.execute(text(sql), {"since": since, "until": until, "code": code,
                                                      "fid": fid, "payer": payer}).mappings()]
     for r in rows:
@@ -603,10 +622,10 @@ def _top(rows, keyf, n=10):
             continue
         a = agg.setdefault(k, {"lines": 0, "amount": 0.0, "claims": set(), "example": r})
         a["lines"] += 1; a["amount"] += r["amt"]; a["claims"].add(r["rid"])
-    tot = len(rows) or 1
+    tot = sum(r["amt"] for r in rows) or 1     # shares are of the denied AMOUNT
     out = [{"key": k, "lines": v["lines"], "claims": len(v["claims"]), "amount": round(v["amount"], 2),
-            "share_pct": round(100 * v["lines"] / tot, 1), "example": v["example"]} for k, v in agg.items()]
-    out.sort(key=lambda x: (-x["lines"], -x["amount"]))
+            "share_pct": round(100 * v["amount"] / tot, 1), "example": v["example"]} for k, v in agg.items()]
+    out.sort(key=lambda x: (-x["amount"], -x["lines"]))
     return out[:n]
 
 
@@ -631,7 +650,7 @@ def drilldown(
     ref_only = sum(1 for r in rows if (r["tpa_comments"] or "").strip() and not r["themes"])
     exploded = [dict(r, theme=t) for r in rows for t in r["themes"]]
     themes = [{"theme": t["key"], "lines": t["lines"], "claims": t["claims"], "amount": t["amount"],
-               "share_pct": round(100 * t["lines"] / (len(rows) or 1), 1),
+               "share_pct": round(100 * t["amount"] / (sum(r["amt"] for r in rows) or 1), 1),
                "example": (t["example"]["tpa_comments"] or "")[:300]}
               for t in _top(exploded, lambda r: r["theme"], 12)]
     acts = [{"activity_code": t["key"], "description": t["example"]["adesc"], "type": t["example"]["activity_type"],
@@ -703,7 +722,7 @@ def drilldown_xlsx(
             ws.column_dimensions[get_column_letter(i)].width = min(w, 60)
 
     ws = wb.active; ws.title = "Comment themes"
-    sheet(ws, ["TPA comment theme", "Lines", "Claims", "Denied AED", "Share %", "Example comment"],
+    sheet(ws, ["TPA comment theme", "Lines", "Claims", "Denied AED", "Share % (AED)", "Example comment"],
           [[t["theme"], t["lines"], t["claims"], t["amount"], t["share_pct"], t["example"]] for t in d["themes"]])
     sheet(wb.create_sheet("Services"), ["Activity code", "Description", "Type", "Lines", "Claims", "Denied AED", "Share %"],
           [[a["activity_code"], a["description"], a["type"], a["lines"], a["claims"], a["amount"], a["share_pct"]] for a in d["activities"]])

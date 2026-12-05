@@ -5,7 +5,7 @@ const fmt = v => (v == null ? "—" : Number(v).toLocaleString("en-GB", { maximu
 
 function Bars({ title, rows, label, sub }) {
   if (!rows?.length) return null;
-  const max = Math.max(...rows.map(r => r.lines));
+  const max = Math.max(...rows.map(r => r.amount));
   return (
     <div>
       <p className="gh-eyebrow mb-2">{title}</p>
@@ -14,10 +14,10 @@ function Bars({ title, rows, label, sub }) {
           <li key={i} className="text-sm">
             <div className="flex items-baseline justify-between gap-3">
               <span className="min-w-0 text-slate-800">{label(r)}{sub && sub(r) && <span className="ml-1 text-xs text-slate-400">{sub(r)}</span>}</span>
-              <span className="whitespace-nowrap text-xs text-slate-500">{fmt(r.lines)} lines · AED {fmt(r.amount)} · {r.share_pct}%</span>
+              <span className="whitespace-nowrap text-xs text-slate-500">AED {fmt(r.amount)} · {r.share_pct}% · {fmt(r.lines)} lines</span>
             </div>
             <div className="mt-0.5 h-1.5 rounded bg-slate-100">
-              <div className="h-1.5 rounded bg-ghaf-600" style={{ width: `${(100 * r.lines) / max}%` }} />
+              <div className="h-1.5 rounded bg-ghaf-600" style={{ width: `${(100 * r.amount) / max}%` }} />
             </div>
           </li>
         ))}
@@ -34,28 +34,28 @@ function Patterns({ rows }) {
     <section>
       <h3 className="gh-label">Patterns: service × principal diagnosis</h3>
       <p className="mb-2 mt-0.5 text-xs text-slate-500">
-        Which service is denied with which principal diagnosis. <b>Denial rate</b> = these denied lines ÷ all remitted
-        lines of the same service with the same principal diagnosis (same TPA, facility and treatment period). A high rate on
-        many lines is a payer rule worth adding to the scrubber.
+        Which service is denied with which principal diagnosis. <b>Denial rate</b> = denied AED ÷ remitted AED of the same
+        service with the same principal diagnosis (same TPA, facility and treatment period). A high rate on
+        a large amount is a payer rule worth adding to the scrubber.
       </p>
       <div className="overflow-x-auto">
         <table className="min-w-full text-sm">
           <thead className="text-left text-xs uppercase tracking-wide text-slate-500">
             <tr><th className="py-1.5 pr-3">Service</th><th className="py-1.5 pr-3">Principal Dx</th>
-              <th className="py-1.5 pr-3 text-right">Denied</th><th className="py-1.5 pr-3 text-right">AED</th>
+              <th className="py-1.5 pr-3 text-right">Lines</th><th className="py-1.5 pr-3 text-right">Denied AED</th>
               <th className="py-1.5 pr-3 text-right">Denial rate</th><th className="py-1.5 pr-3">Most used TPA remark</th>
               <th className="py-1.5">Main clinician</th></tr>
           </thead>
           <tbody className="divide-y divide-slate-100">
             {rows.map((p, i) => (
-              <tr key={i} className={p.denial_rate_pct >= 70 && p.lines >= 10 ? "bg-denied/5" : ""}>
+              <tr key={i} className={p.denial_rate_pct >= 70 && p.amount >= 1000 ? "bg-denied/5" : ""}>
                 <td className="py-1.5 pr-3 font-mono text-xs">{p.activity_code}{p.activity && <span className="block font-sans text-slate-500">{p.activity}</span>}</td>
                 <td className="py-1.5 pr-3 font-mono text-xs">{p.diagnosis_code}{p.diagnosis && <span className="block font-sans text-slate-500">{p.diagnosis}</span>}</td>
                 <td className="py-1.5 pr-3 text-right tabular-nums">{p.lines.toLocaleString()}</td>
                 <td className="py-1.5 pr-3 text-right tabular-nums">{Math.round(p.amount).toLocaleString()}</td>
                 <td className="py-1.5 pr-3 text-right tabular-nums">
                   <span className={p.denial_rate_pct >= 70 ? "font-semibold text-denied" : ""}>{rate(p.denial_rate_pct)}</span>
-                  {p.remitted_lines ? <span className="block text-xs text-slate-400">of {p.remitted_lines}</span> : null}
+                  {p.remitted_amount ? <span className="block text-xs text-slate-400">of AED {fmt(p.remitted_amount)}</span> : null}
                 </td>
                 <td className="py-1.5 pr-3 text-xs text-slate-700">{clean(p.remark) || "—"}</td>
                 <td className="py-1.5 text-xs">{p.clinician || "—"}{p.clinician_share_pct != null && <span className="text-slate-400"> · {p.clinician_share_pct}%</span>}</td>

@@ -16,7 +16,7 @@ WHERE x.xml_type = 'ClaimSubmission' AND x.parse_status = 'parsed'
   AND NOT EXISTS (SELECT 1 FROM scrub_xml_findings f WHERE f.raw_xml_id = x.id)
   AND (x.submission_date >= now() - make_interval(months => :m)
        OR x.id IN (SELECT c.raw_xml_id FROM claims c JOIN remittances r ON r.facility_id = c.facility_id AND r.claim_id = c.claim_id
-                   WHERE r.remittance_date >= current_date - 21 AND c.raw_xml_id IS NOT NULL))
+                   WHERE r.ra_date >= current_date - 21 AND c.raw_xml_id IS NOT NULL))
 ORDER BY x.submission_date DESC NULLS LAST, x.id DESC
 """
 

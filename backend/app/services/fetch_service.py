@@ -505,6 +505,13 @@ def _extract_xml_from_bytes(raw: bytes, filename: str) -> List[Dict[str, Any]]:
     return [{"xml": xml_str, "filename": filename}]
 
 
+def _header_tx_date(xml: str) -> Optional[date]:
+    """<Header><TransactionDate> of a DHPO file (first one in the document) → date, or None."""
+    import re
+    m = re.search(r"<(?:\w+:)?TransactionDate>\s*([^<]+?)\s*</", (xml or "")[:5000])
+    return _parse_tx_date(m.group(1)) if m else None
+
+
 def _parse_tx_date(date_str: str) -> Optional[date]:
     """Parse eClaimLink TransactionDate in any common format → date, or return None."""
     if not date_str:
@@ -971,17 +978,14 @@ class DHASyncService:
                 log.info("Skipping already-stored file: %s", file_name)
                 continue
 
+            # RA date = DHPO TransactionDate from the listing (DHPO only accepts a file whose
+            # Header TransactionDate is the posting date). If the listing has none, the file's
+            # own Header TransactionDate is read after download; file name / window end are last.
             tx_date   = _parse_tx_date(desc.get("transaction_date", ""))
+            name_date = None
             if tx_date is None:
-                tx_date = _parse_date_from_filename(file_name)
-                if tx_date:
-                    log.info("tx_date extracted from filename %s → %s", file_name, tx_date)
-                else:
-                    log.warning(
-                        "Could not parse TransactionDate '%s' from file '%s'; "
-                        "falling back to date_to=%s",
-                        desc.get("transaction_date", ""), file_name, date_to,
-                    )
+                name_date = _parse_date_from_filename(file_name)
+                log.warning("No TransactionDate in DHPO listing for '%s'; will use the file header date", file_name)
 
             log.info(
                 "Downloading FileID=%s FileName=%s RecordCount=%s tx_date=%s",
@@ -1003,10 +1007,13 @@ class DHASyncService:
                 continue
 
             for item in extracted:
+                sub_date = tx_date or _header_tx_date(item["xml"]) or name_date or date_to
+                if not tx_date:
+                    log.info("RA date for %s → %s (header / file name / window end)", item["filename"], sub_date)
                 payloads.append({
                     "xml":             item["xml"],
                     "filename":        item["filename"],
-                    "submission_date": tx_date or date_to,
+                    "submission_date": sub_date,
                 })
 
             # SetTransactionDownloaded intentionally skipped — we want files

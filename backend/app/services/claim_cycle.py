@@ -64,11 +64,12 @@ BEGIN
   p AS (   -- every RA row counts (the same RA file id is reused across a claim's RAs)
     SELECT facility_id, claim_id, count(*) ra_n, sum(coalesce(paid_amount, 0)) paid,
            (array_agg(coalesce(net_amount, 0) ORDER BY id DESC))[1] lnet,
-           (array_agg(remittance_date::date ORDER BY id DESC))[1] last_ra,
-           max(remittance_date::date) max_ra,
-           (array_agg(coalesce(paid_amount, 0) ORDER BY remittance_date, id))[1] fpaid,
-           (array_agg(nullif(denial_code, '') ORDER BY remittance_date DESC, id DESC) FILTER (WHERE nullif(denial_code, '') IS NOT NULL))[1] dcode,
-           (array_agg(denial_description ORDER BY remittance_date DESC, id DESC) FILTER (WHERE nullif(denial_code, '') IS NOT NULL))[1] ddesc
+           -- RA date = DHPO TransactionDate (remittances.ra_date); remittance_date is the payer's settlement date
+           (array_agg(ra_date ORDER BY ra_date DESC, id DESC))[1] last_ra,
+           max(ra_date) max_ra,
+           (array_agg(coalesce(paid_amount, 0) ORDER BY ra_date, id))[1] fpaid,
+           (array_agg(nullif(denial_code, '') ORDER BY ra_date DESC, id DESC) FILTER (WHERE nullif(denial_code, '') IS NOT NULL))[1] dcode,
+           (array_agg(denial_description ORDER BY ra_date DESC, id DESC) FILTER (WHERE nullif(denial_code, '') IS NOT NULL))[1] ddesc
     FROM remittances GROUP BY 1, 2)
   SELECT ca.*, p.ra_n, p.paid, p.lnet, p.last_ra, p.max_ra, p.fpaid, p.dcode, p.ddesc
   FROM ca LEFT JOIN p ON p.facility_id = ca.facility_id AND p.claim_id = ca.claim_id

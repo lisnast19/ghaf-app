@@ -203,17 +203,19 @@ def norm_code(c: Optional[str]) -> str:
 # ── Payer recovery model ──────────────────────────────────────────────────────
 _HIST_SQL = text("""
 WITH den AS (
-  SELECT r.facility_id, r.claim_id, r.remittance_date AS d1, d.activity_id,
+  SELECT r.facility_id, r.claim_id, COALESCE(rxd.submission_date::date, r.remittance_date) AS d1, d.activity_id,
          upper(trim(split_part(split_part(COALESCE(NULLIF(d.denial_code,''), r.denial_code),'|',1),',',1))) AS code,
          GREATEST(COALESCE(d.net,0) - COALESCE(d.paid_amount,0),0) AS denied
   FROM remittances r JOIN remittance_activity_details d ON d.remittance_id_fk = r.id
-  WHERE r.facility_id = :f AND r.remittance_date >= :since
+  LEFT JOIN raw_xml_store rxd ON rxd.id = r.raw_xml_id   -- RA date = DHPO posted date
+  WHERE r.facility_id = :f AND COALESCE(rxd.submission_date::date, r.remittance_date) >= :since
     AND COALESCE(d.net,0) - COALESCE(d.paid_amount,0) > 0.009
 ), later AS (
   SELECT den.*, (SELECT SUM(COALESCE(d2.paid_amount,0)) FROM remittances r2
                  JOIN remittance_activity_details d2 ON d2.remittance_id_fk = r2.id
+                 LEFT JOIN raw_xml_store rx2 ON rx2.id = r2.raw_xml_id
                  WHERE r2.facility_id = den.facility_id AND r2.claim_id = den.claim_id
-                   AND r2.remittance_date > den.d1 AND d2.activity_id = den.activity_id) AS paid_later
+                   AND COALESCE(rx2.submission_date::date, r2.remittance_date) > den.d1 AND d2.activity_id = den.activity_id) AS paid_later
   FROM den
   WHERE EXISTS (SELECT 1 FROM claims x WHERE x.facility_id = den.facility_id AND x.claim_id = den.claim_id
                 AND x.resubmission_key <> '' AND x.submission_date::date >= den.d1)
@@ -262,7 +264,8 @@ def recovery_model(db: Session, fid: int):
 # ── Worklist ─────────────────────────────────────────────────────────────────
 _OPEN_SQL = text("""
 WITH den AS (
-  SELECT r.id AS rid, r.facility_id, r.claim_id, r.payer_id, r.remittance_date AS ra_date,
+  SELECT r.id AS rid, r.facility_id, r.claim_id, r.payer_id, COALESCE(rxd.submission_date::date, r.remittance_date) AS ra_date,
+         r.remittance_date AS settlement_date,
          r.created_at AS received_at, r.tpa_comments,
          d.activity_id, d.activity_code,
          COALESCE(NULLIF(d.denial_code,''), r.denial_code) AS denial_code,
@@ -270,7 +273,8 @@ WITH den AS (
          GREATEST(COALESCE(d.net,0) - COALESCE(d.paid_amount,0), 0) AS denied
   FROM remittances r
   JOIN remittance_activity_details d ON d.remittance_id_fk = r.id
-  WHERE r.facility_id = :f AND r.remittance_date >= :since
+  LEFT JOIN raw_xml_store rxd ON rxd.id = r.raw_xml_id   -- RA date = DHPO posted date
+  WHERE r.facility_id = :f AND COALESCE(rxd.submission_date::date, r.remittance_date) >= :since
     AND COALESCE(d.net,0) - COALESCE(d.paid_amount,0) > 0.009
 )
 SELECT den.*,

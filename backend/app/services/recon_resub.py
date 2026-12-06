@@ -39,9 +39,10 @@ WITH wb AS (
   GROUP BY 1, 2),
 ra AS (
   SELECT DISTINCT ON (wb.facility_id, wb.claim_id) wb.facility_id, wb.claim_id, r.id ra_id,
-         r.remittance_date, r.payer_id ra_payer, r.claim_id_payer
+         COALESCE(rxd.submission_date::date, r.remittance_date) AS remittance_date, r.payer_id ra_payer, r.claim_id_payer
   FROM wb JOIN remittances r ON r.facility_id = wb.facility_id AND r.claim_id = wb.claim_id
-  ORDER BY wb.facility_id, wb.claim_id, r.remittance_date DESC, r.id DESC),
+  LEFT JOIN raw_xml_store rxd ON rxd.id = r.raw_xml_id   -- RA date = DHPO posted date
+  ORDER BY wb.facility_id, wb.claim_id, COALESCE(rxd.submission_date::date, r.remittance_date) DESC, r.id DESC),
 den AS (
   SELECT ra.facility_id, ra.claim_id,
          round(sum(greatest(coalesce(d.net,0) - coalesce(d.paid_amount,0), 0))::numeric, 2) denied_total,

@@ -188,8 +188,10 @@ ORDER BY submission_date DESC NULLS LAST, id DESC LIMIT 1""")
 _ACT_SQL = text("SELECT * FROM claim_activities WHERE claim_id_fk = :id ORDER BY sequence_no, id")
 _DX_SQL = text("SELECT * FROM claim_diagnoses WHERE claim_id_fk = :id ORDER BY sequence_no, id")
 _RA_SQL = text("""
-SELECT * FROM remittances WHERE facility_id = :f AND claim_id = :c
-ORDER BY remittance_date DESC NULLS LAST, id DESC LIMIT 1""")
+SELECT r.*, COALESCE(rxd.submission_date::date, r.remittance_date) AS ra_date   -- RA date = DHPO posted date
+FROM remittances r LEFT JOIN raw_xml_store rxd ON rxd.id = r.raw_xml_id
+WHERE r.facility_id = :f AND r.claim_id = :c
+ORDER BY COALESCE(rxd.submission_date::date, r.remittance_date) DESC NULLS LAST, r.id DESC LIMIT 1""")
 _RAD_SQL = text("SELECT * FROM remittance_activity_details WHERE remittance_id_fk = :id ORDER BY id")
 _HIST_SQL = text("""
 SELECT DISTINCT ON (c.claim_id) c.id, c.claim_id, c.encounter_start, c.clinician_id,
@@ -206,10 +208,11 @@ SELECT DISTINCT ON (c.claim_id, upper(a.activity_code)) upper(a.activity_code) A
        a.net, ra.paid_amount AS paid, ra.denial_code, ra.remittance_date
 FROM claims c JOIN claim_activities a ON a.claim_id_fk = c.id
 LEFT JOIN LATERAL (
-    SELECT d.paid_amount, d.denial_code, r.remittance_date
+    SELECT d.paid_amount, d.denial_code, COALESCE(rxd.submission_date::date, r.remittance_date) AS remittance_date
     FROM remittances r JOIN remittance_activity_details d ON d.remittance_id_fk = r.id
+    LEFT JOIN raw_xml_store rxd ON rxd.id = r.raw_xml_id
     WHERE r.facility_id = c.facility_id AND r.claim_id = c.claim_id AND d.activity_id = a.activity_id
-    ORDER BY r.remittance_date DESC NULLS LAST, r.id DESC LIMIT 1) ra ON true
+    ORDER BY 3 DESC NULLS LAST, r.id DESC LIMIT 1) ra ON true
 WHERE c.facility_id = :f AND c.member_id = :m AND c.claim_id <> :c
   AND c.encounter_start >= :d0 AND c.encounter_start < :d1 AND upper(a.activity_code) = ANY(:codes)
 ORDER BY c.claim_id, upper(a.activity_code), c.submission_date DESC NULLS LAST, c.id DESC""")
@@ -538,10 +541,10 @@ def build_draft(db: Session, facility_id: int, claim_id: str) -> Dict[str, Any]:
         warnings.append("Riayati (MOH) claim — output is Riayati JSON in the original format; DHPO upload does not apply.")
     elif c.source_channel and c.source_channel != "FILE":
         warnings.append(f"Claim came in via {c.source_channel} — DHPO resubmission may not apply.")
-    if ra and ra.remittance_date and c.submission_date and c.submission_date > ra.remittance_date:
+    if ra and ra.ra_date and c.submission_date and (c.submission_date.date() if hasattr(c.submission_date, "hour") else c.submission_date) > ra.ra_date:
         warnings.append("The latest submission is newer than the latest RA — a resubmission may already be pending.")
 
-    sn = sn_status(db, facility_id, claim_id, ra.remittance_date if ra else None)
+    sn = sn_status(db, facility_id, claim_id, ra.ra_date if ra else None)
     warnings.extend(sn["notes"])
 
     # IDPayer from the RA when the claim lacks it
@@ -662,7 +665,8 @@ def build_draft(db: Session, facility_id: int, claim_id: str) -> Dict[str, Any]:
             "net": float(c.net_amount or 0), "submission_date": c.submission_date.isoformat() if c.submission_date else None,
             "resubmission_count": c.resubmission_count, "last_resubmission_type": c.resubmission_type,
             "source": source, "raw_xml_id": c.raw_xml_id,
-            "ra": None if not ra else {"remittance_date": ra.remittance_date.isoformat() if ra.remittance_date else None,
+            "ra": None if not ra else {"remittance_date": ra.ra_date.isoformat() if ra.ra_date else None,
+                                     "settlement_date": ra.remittance_date.isoformat() if ra.remittance_date else None,
                                        "paid": float(ra.paid_amount or 0), "denied": float(ra.denial_amount or 0),
                                        "status": ra.claim_status_ra, "id_payer": ra.claim_id_payer},
             "diagnoses": dx_list, "activities": activities,

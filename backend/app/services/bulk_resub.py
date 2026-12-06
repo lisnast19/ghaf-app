@@ -152,13 +152,15 @@ def _facilities_with_login(db: Session) -> set:
 CANDIDATE_SQL = """
 WITH latest AS (
     SELECT DISTINCT ON (r.facility_id, r.claim_id)
-           r.id, r.facility_id, r.claim_id, r.claim_id_payer, r.payer_id, r.remittance_date,
+           r.id, r.facility_id, r.claim_id, r.claim_id_payer, r.payer_id,
+           COALESCE(x.submission_date::date, r.remittance_date) AS remittance_date,   -- RA date = DHPO posted date
+           r.remittance_date AS settlement_date,
            COALESCE(r.net_amount, 0) AS net, COALESCE(r.paid_amount, 0) AS paid,
            r.denial_code, x.source_filename AS ra_ref
     FROM remittances r
     LEFT JOIN raw_xml_store x ON x.id = r.raw_xml_id
     WHERE r.facility_id = ANY(:fids) {date_filter}
-    ORDER BY r.facility_id, r.claim_id, r.remittance_date DESC, r.id DESC
+    ORDER BY r.facility_id, r.claim_id, COALESCE(x.submission_date::date, r.remittance_date) DESC, r.id DESC
 )
 SELECT l.*, f.facility_name,
        (SELECT cx.source_filename FROM claims c LEFT JOIN raw_xml_store cx ON cx.id = c.raw_xml_id
@@ -166,7 +168,7 @@ SELECT l.*, f.facility_name,
          ORDER BY c.submission_date DESC NULLS LAST, c.id DESC LIMIT 1)                 AS sub_ref,
        EXISTS (SELECT 1 FROM claims c WHERE c.facility_id = l.facility_id AND c.claim_id = l.claim_id) AS has_sub,
        (SELECT string_agg(t.remarks, E'\\n' ORDER BY t.updated_at) FROM resub_tracking t
-         WHERE t.facility_id = l.facility_id AND t.claim_id = l.claim_id AND t.ra_date = l.remittance_date) AS existing_remarks,
+         WHERE t.facility_id = l.facility_id AND t.claim_id = l.claim_id AND t.ra_date IN (l.remittance_date, l.settlement_date)) AS existing_remarks,
        sn.resubs, COALESCE(sn.first_orig, sn.first_any) AS first_sub,
        EXISTS (SELECT 1 FROM resub_tracking t WHERE t.facility_id = l.facility_id AND t.claim_id = l.claim_id
                  AND t.status = :recon_agreed) AS recon_agreed
@@ -189,7 +191,7 @@ def candidates(db: Session, facility_ids: List[int], search: Optional[str] = Non
     from .resub_worklist import RECON_AGREED
     params = {"fids": facility_ids, "lim": limit, "recon_agreed": RECON_AGREED}
     search_filter = id_filter = ""
-    date_filter = "AND r.remittance_date >= CURRENT_DATE - INTERVAL '400 days'"
+    date_filter = "AND COALESCE(x.submission_date::date, r.remittance_date) >= CURRENT_DATE - INTERVAL '400 days'"
     if search:
         params["s"] = f"%{search.strip()}%"
         search_filter = "AND (l.claim_id ILIKE :s OR l.claim_id_payer ILIKE :s OR l.ra_ref ILIKE :s)"
@@ -411,10 +413,10 @@ def refresh_matches(db: Session, batch_id: int) -> None:
         ras = {}
         for m in db.execute(text("""
             SELECT DISTINCT ON (r.facility_id, upper(r.claim_id)) r.id, r.facility_id, upper(r.claim_id) AS cid,
-                   r.remittance_date, x.source_filename
+                   COALESCE(x.submission_date::date, r.remittance_date) AS remittance_date, x.source_filename
             FROM remittances r LEFT JOIN raw_xml_store x ON x.id = r.raw_xml_id
             WHERE r.facility_id = ANY(:f) AND r.claim_id = ANY(:c)
-            ORDER BY r.facility_id, upper(r.claim_id), r.remittance_date DESC, r.id DESC"""), {"f": fids, "c": cids}).mappings():
+            ORDER BY r.facility_id, upper(r.claim_id), COALESCE(x.submission_date::date, r.remittance_date) DESC, r.id DESC"""), {"f": fids, "c": cids}).mappings():
             ras[(m["facility_id"], m["cid"])] = m
         subs: Dict[tuple, list] = defaultdict(list)
         for m in db.execute(text("""

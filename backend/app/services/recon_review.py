@@ -59,10 +59,11 @@ SELECT f.claim_id, array_agg(DISTINCT f.rule_id) AS rules
 FROM scrub_xml_findings f JOIN claims c ON c.raw_xml_id = f.raw_xml_id AND c.claim_id = f.claim_id AND c.facility_id = :f
 WHERE f.claim_id = ANY(:ids) AND f.rule_id <> 'ALL_CLEAR' GROUP BY 1""")
 _PREV_SQL = text("""
-SELECT r.claim_id, d.activity_id, d.denial_code, r.remittance_date
+SELECT r.claim_id, d.activity_id, d.denial_code, COALESCE(rxd.submission_date::date, r.remittance_date) AS remittance_date
 FROM remittances r JOIN remittance_activity_details d ON d.remittance_id_fk = r.id
+LEFT JOIN raw_xml_store rxd ON rxd.id = r.raw_xml_id   -- RA date = DHPO posted date
 WHERE r.facility_id = :f AND r.claim_id = ANY(:ids) AND COALESCE(d.denial_code, '') <> ''
-ORDER BY r.remittance_date""")
+ORDER BY 4""")
 _SCRUBBED_SQL = text("""
 SELECT DISTINCT c.claim_id FROM claims c JOIN scrub_xml_findings f ON f.raw_xml_id = c.raw_xml_id
 WHERE c.facility_id = :f AND c.claim_id = ANY(:ids)""")
@@ -72,8 +73,9 @@ SELECT c.member_id, upper(a.activity_code) AS code, c.claim_id, c.encounter_star
 FROM claims c JOIN claim_activities a ON a.claim_id_fk = c.id
 JOIN LATERAL (
     SELECT d.paid_amount FROM remittances r JOIN remittance_activity_details d ON d.remittance_id_fk = r.id
+    LEFT JOIN raw_xml_store rxd ON rxd.id = r.raw_xml_id
     WHERE r.facility_id = c.facility_id AND r.claim_id = c.claim_id AND d.activity_id = a.activity_id
-    ORDER BY r.remittance_date DESC NULLS LAST, r.id DESC LIMIT 1) ra ON ra.paid_amount > 0
+    ORDER BY COALESCE(rxd.submission_date::date, r.remittance_date) DESC NULLS LAST, r.id DESC LIMIT 1) ra ON ra.paid_amount > 0
 WHERE c.facility_id = :f AND c.member_id = ANY(:members) AND upper(a.activity_code) = ANY(:codes)
   AND c.encounter_start >= :d0""")
 

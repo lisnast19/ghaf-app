@@ -3,7 +3,7 @@ import apiClient from "../api/client";
 import { useAuth } from "../context/AuthContext";
 import PrepareResubmission from "../components/resub/PrepareResubmission";
 
-// RA last 21 days (SN 03/2019): every denied claim from RAs received in the window, grouped by RA file.
+// RA last 21 days (SN 03/2019): every denied claim from RAs posted on DHPO in the window, grouped by RA file.
 // Scrubbed claims get the resubmission comment prepared automatically; the rest are written by the team.
 const STAGE = {
   candidate:      { label: "Resubmission candidate", cls: "bg-emerald-100 text-emerald-800" },
@@ -184,7 +184,7 @@ export default function Ra21Resub({ facilityId }) {
   return (
     <div className="space-y-3">
       <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
-        Every denied claim from RAs received in the last {data.window_days} days (SN 03/2019: resubmit within 21 days of the RA).
+        Every denied claim from RAs posted on DHPO in the last {data.window_days} days (SN 03/2019: resubmit within 21 days of the DHPO posted date).
         A claim on its first RA with a denial is a <b>resubmission candidate</b>; after the 1st resubmission it moves to <b>reconciliation</b>.
         Scrubbed claims get the comment prepared automatically; for the others the team writes it.
       </div>
@@ -203,7 +203,7 @@ export default function Ra21Resub({ facilityId }) {
         <div key={f.ra_file} className="gh-card overflow-hidden">
           <div className="flex flex-wrap items-center gap-3 border-b border-slate-100 bg-slate-50 px-4 py-2 text-xs">
             <span className="font-medium text-slate-800">{f.ra_file}</span>
-            <span className="text-slate-500">RA {f.remittance_date}</span>
+            <span className="text-slate-500">DHPO posted {f.remittance_date}</span>
             <span className={f.days_left <= 5 ? "font-semibold text-red-700" : "text-slate-600"}>resubmit by {f.resubmit_by} · {f.days_left}d left</span>
             <span className="ml-auto text-slate-600">{f.claims.length} claims · AED {fmt(f.claims.reduce((a, c) => a + c.denied, 0))} denied</span>
           </div>

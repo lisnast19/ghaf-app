@@ -119,15 +119,18 @@ def get_history(facility_id: int, claim_id: str, db: Session = Depends(get_db),
 
 
 # ---------------------------------------------------------------------------
-# RA last 21 days — every denied claim from RAs received in the SN 03/2019 21-day window, grouped by RA file.
+# RA last 21 days — every denied claim from RAs posted on DHPO in the SN 03/2019 21-day window, grouped by RA file.
 # Stage: candidate (initial claim, first RA with a denial) · reconciliation (1st resubmission done) ·
 #        limit (2 used) · awaiting_ra (resubmitted after this RA).
 # ---------------------------------------------------------------------------
 RA21_SQL = """
 WITH ra AS (
-  SELECT r.claim_id, r.ra_file_id, r.remittance_date, r.raw_xml_id, COALESCE(r.paid_amount,0) paid, COALESCE(r.denial_amount,0) denied
-  FROM remittances r
-  WHERE r.facility_id = :fid AND r.denial_amount > 0 AND r.remittance_date >= current_date - 21),  -- every RA (ra_file_id is reused)
+  -- 21 days count from the DHPO posted (transaction) date of the RA file; settlement date if it is missing
+  SELECT r.claim_id, r.ra_file_id, COALESCE(px.submission_date, r.remittance_date) AS remittance_date,
+         r.remittance_date AS settlement_date, r.raw_xml_id, COALESCE(r.paid_amount,0) paid, COALESCE(r.denial_amount,0) denied
+  FROM remittances r LEFT JOIN raw_xml_store px ON px.id = r.raw_xml_id
+  WHERE r.facility_id = :fid AND r.denial_amount > 0
+    AND COALESCE(px.submission_date, r.remittance_date)::date >= current_date - 21),  -- every RA (ra_file_id is reused)
 cl AS (
   SELECT c.claim_id, count(*) FILTER (WHERE COALESCE(c.resubmission_key,'') <> '') AS used,
          max(c.submission_date) AS last_sub,

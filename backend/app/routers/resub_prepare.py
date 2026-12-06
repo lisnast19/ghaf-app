@@ -125,11 +125,9 @@ def get_history(facility_id: int, claim_id: str, db: Session = Depends(get_db),
 # ---------------------------------------------------------------------------
 RA21_SQL = """
 WITH ra AS (
-  SELECT DISTINCT ON (r.claim_id, r.ra_file_id, r.net_amount, r.paid_amount, r.denial_amount)
-         r.claim_id, r.ra_file_id, r.remittance_date, r.raw_xml_id, COALESCE(r.paid_amount,0) paid, COALESCE(r.denial_amount,0) denied
+  SELECT r.claim_id, r.ra_file_id, r.remittance_date, r.raw_xml_id, COALESCE(r.paid_amount,0) paid, COALESCE(r.denial_amount,0) denied
   FROM remittances r
-  WHERE r.facility_id = :fid AND r.denial_amount > 0 AND r.remittance_date >= current_date - 21
-  ORDER BY r.claim_id, r.ra_file_id, r.net_amount, r.paid_amount, r.denial_amount, r.id),
+  WHERE r.facility_id = :fid AND r.denial_amount > 0 AND r.remittance_date >= current_date - 21),  -- every RA (ra_file_id is reused)
 cl AS (
   SELECT c.claim_id, count(*) FILTER (WHERE COALESCE(c.resubmission_key,'') <> '') AS used,
          max(c.submission_date) AS last_sub,

@@ -510,10 +510,8 @@ ORIG_CTE = """
     oc_l AS (SELECT DISTINCT ON (claim_id) claim_id, raw_xml_id AS last_xml, submission_date AS last_sub
              FROM oc_all ORDER BY claim_id, submission_date DESC NULLS LAST, id DESC),
     oc_u AS (SELECT claim_id, count(*) FILTER (WHERE is_resub) AS used FROM oc_all GROUP BY 1),
-    oc_r AS (SELECT DISTINCT ON (r.claim_id, r.ra_file_id, r.net_amount, r.paid_amount, r.denial_amount)
-                    r.id, r.claim_id, r.remittance_date, COALESCE(r.paid_amount, 0) AS paid
-             FROM remittances r WHERE r.facility_id = :fid
-             ORDER BY r.claim_id, r.ra_file_id, r.net_amount, r.paid_amount, r.denial_amount, r.id),
+    oc_r AS (SELECT r.id, r.claim_id, r.remittance_date, COALESCE(r.paid_amount, 0) AS paid  -- every RA counts (ra_file_id is reused)
+             FROM remittances r WHERE r.facility_id = :fid),
     oc_g AS (SELECT claim_id, sum(paid) AS paid, max(remittance_date) AS last_ra, array_agg(id) AS ra_ids
              FROM oc_r GROUP BY 1),
     oc AS (SELECT o.claim_id, o.orig_xml, o.orig_net, o.first_sub, l.last_xml, l.last_sub, u.used, g.last_ra, g.ra_ids,

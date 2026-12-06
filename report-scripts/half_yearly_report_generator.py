@@ -372,7 +372,7 @@ def get_denial_codes(conn, fac_id):
         , den AS (SELECT claim_id, sub_month FROM outcome WHERE final_rejection + resub_rejected > 0),
         lr AS (SELECT DISTINCT ON (r.claim_id) r.claim_id, r.id AS rid
                FROM remittances r JOIN den USING (claim_id)
-               WHERE r.facility_id = :fid ORDER BY r.claim_id, r.id DESC)
+               WHERE r.facility_id = :fid ORDER BY r.claim_id, r.ra_date DESC, r.id DESC)
         SELECT den.sub_month AS month_dt, SPLIT_PART(UPPER(TRIM(a.denial_code)), '|', 1) AS code,
                SUM(GREATEST(COALESCE(a.net, 0) - COALESCE(a.paid_amount, 0), 0)) AS amt
         FROM den JOIN lr USING (claim_id)
@@ -1339,62 +1339,40 @@ def get_denial_analysis(conn, fac_id):
     Rejected), grouped by responsibility bucket via the latest RA's first denial
     code; plus the top denial codes and denied services per bucket."""
     params = {'fid': fac_id, 's': period_start, 'e': period_end}
-    rows = conn.execute(text("""
-        WITH initial AS (
-            SELECT DISTINCT ON (c.facility_id, c.claim_id) c.facility_id, c.claim_id, c.net_amount AS initial_net
-            FROM claims c
-            WHERE c.facility_id = :fid AND c.resubmission_key = ''
-              AND c.encounter_start::date >= :s AND c.encounter_start::date <= :e
-            ORDER BY c.facility_id, c.claim_id, c.id ASC),
-        resub AS (
-            SELECT DISTINCT ON (c.facility_id, c.claim_id) c.facility_id, c.claim_id, c.net_amount AS resub_net
-            FROM claims c JOIN initial i USING (facility_id, claim_id)
-            WHERE c.resubmission_key NOT IN ('', 'reconciliation')
-            ORDER BY c.facility_id, c.claim_id, c.id DESC),
-        ra AS (
-            SELECT r.facility_id, r.claim_id, COUNT(*) AS ra_count,
-                   COALESCE(SUM(r.paid_amount), 0)                    AS paid,
-                   (ARRAY_AGG(r.net_amount   ORDER BY r.id DESC))[1]  AS latest_ra_net,
-                   (ARRAY_AGG(r.id           ORDER BY r.id DESC))[1]  AS last_ra_id,
-                   (ARRAY_AGG(r.denial_code  ORDER BY r.id DESC))[1]  AS last_code,
-                   (ARRAY_AGG(r.tpa_comments ORDER BY r.id DESC))[1]  AS last_tpa,
-                   (ARRAY_AGG(r.ra_date ORDER BY r.ra_date DESC, r.id DESC))[1] AS last_ra_date
-            FROM remittances r JOIN initial i USING (facility_id, claim_id)
-            WHERE r.facility_id = :fid
-            GROUP BY r.facility_id, r.claim_id),
-        pc AS (
-            SELECT i.claim_id, COALESCE(rs.resub_net, 0) AS resub_net, ra.ra_count, ra.paid,
-                   ra.last_ra_id, ra.last_code, ra.last_tpa, ra.last_ra_date,
-                   GREATEST(CASE WHEN COALESCE(i.initial_net, 0) = 0 AND COALESCE(ra.latest_ra_net, 0) > 0
-                                 THEN ra.latest_ra_net ELSE COALESCE(i.initial_net, 0) END, ra.paid) AS eff_net
-            FROM initial i JOIN ra USING (facility_id, claim_id)
-            LEFT JOIN resub rs USING (facility_id, claim_id)),
-        d AS (SELECT *, GREATEST(eff_net - paid, 0) AS denial FROM pc)
-        SELECT claim_id, last_ra_id, last_code, last_tpa,
-               CASE WHEN resub_net = 0 AND denial > 0
-                         AND NOT (last_ra_date IS NOT NULL AND last_ra_date::date > CURRENT_DATE - 21) THEN denial
-                    WHEN resub_net > 0 AND ra_count >= 2 AND denial > 0 THEN LEAST(resub_net, denial)
-                    ELSE 0 END AS denied
-        FROM d
+    # Same basis as the Dashboard: claim_outcome Denied (Final Rejection + Resub Rejected) for claims treated in
+    # the period; latest RA = latest RA date (DHPO TransactionDate), never the row id.
+    rows = conn.execute(text(PER_CLAIM_CTES + """
+        , lr AS (SELECT DISTINCT ON (r.claim_id) r.claim_id, r.id AS last_ra_id, r.denial_code AS last_code,
+                        r.tpa_comments AS last_tpa
+                 FROM remittances r JOIN outcome USING (claim_id)
+                 WHERE r.facility_id = :fid ORDER BY r.claim_id, r.ra_date DESC, r.id DESC)
+        SELECT o.claim_id, lr.last_ra_id, lr.last_code, lr.last_tpa, o.ra_net, o.initial_net,
+               o.final_rejection + o.resub_rejected AS denied
+        FROM outcome o JOIN lr USING (claim_id)
     """), params).fetchall()
 
     from collections import defaultdict, Counter
     import re
     D = [(r, float(r.denied or 0)) for r in rows if float(r.denied or 0) > 0]
-    ra_claim = {r.last_ra_id: r.claim_id for r, _ in D}
     claim_row = {r.claim_id: (r, amt) for r, amt in D}
 
-    # Denied service lines on each claim's latest remittance
-    lines = defaultdict(list)                       # claim_id -> [[activity, code, line_amt, bucket, tag]]
-    if ra_claim:
+    # Denied service lines: every RA of the claim counts; per activity the latest denial code and reason (by RA
+    # date) and unpaid = activity net - everything paid on it. Each claim's Denied is split over these lines.
+    lines = defaultdict(list)                       # claim_id -> [[activity, code, line_amt, bucket, tag, reason]]
+    if claim_row:
         for a in conn.execute(text("""
-            SELECT remittance_id_fk, activity_code, denial_code, COALESCE(denial_description, '') AS reason,
-                   GREATEST(COALESCE(net, 0) - COALESCE(paid_amount, 0), 0) AS amt
-            FROM remittance_activity_details
-            WHERE remittance_id_fk = ANY(:ids) AND COALESCE(TRIM(denial_code), '') <> ''"""), {'ids': list(ra_claim)}):
-            if float(a.amt or 0) <= 0: continue
-            lines[ra_claim[a.remittance_id_fk]].append(
-                [str(a.activity_code or '').strip(), (a.denial_code or '').split('|')[0].strip().upper(),
+            SELECT r.claim_id, ad.activity_id, max(ad.activity_code) AS activity_code,
+                   (array_agg(nullif(TRIM(ad.denial_code), '') ORDER BY r.ra_date DESC, r.id DESC)
+                      FILTER (WHERE nullif(TRIM(ad.denial_code), '') IS NOT NULL))[1] AS denial_code,
+                   (array_agg(COALESCE(ad.denial_description, '') ORDER BY r.ra_date DESC, r.id DESC)
+                      FILTER (WHERE nullif(TRIM(ad.denial_code), '') IS NOT NULL))[1] AS reason,
+                   GREATEST(max(COALESCE(ad.net, 0)) - sum(COALESCE(ad.paid_amount, 0)), 0) AS amt
+            FROM remittances r JOIN remittance_activity_details ad ON ad.remittance_id_fk = r.id
+            WHERE r.facility_id = :fid AND r.claim_id = ANY(:ids)
+            GROUP BY r.claim_id, ad.activity_id"""), {'fid': fac_id, 'ids': list(claim_row)}):
+            if not a.denial_code or float(a.amt or 0) <= 0: continue
+            lines[a.claim_id].append(
+                [str(a.activity_code or '').strip(), a.denial_code.split('|')[0].strip().upper(),
                  float(a.amt), None, None, a.reason])
     for r, amt in D:                                # no line detail -> whole claim on its first code
         if not lines[r.claim_id]:
@@ -1586,10 +1564,13 @@ def get_denial_analysis(conn, fac_id):
     if clin:
         all_ids = [r.claim_id for r in rows]
         cmap = {x.claim_id: (x.cn or '—') for x in conn.execute(text("""
-            SELECT DISTINCT ON (claim_id) claim_id, COALESCE(NULLIF(TRIM(clinician_name), ''), clinician_id) AS cn
+            SELECT DISTINCT ON (claim_id) claim_id, COALESCE(NULLIF(TRIM(clinician_id), ''), NULLIF(TRIM(clinician_name), '')) AS cn
             FROM claims WHERE facility_id = :fid AND claim_id = ANY(:ids) AND resubmission_key = ''
             ORDER BY claim_id, id"""), {'fid': fac_id, 'ids': all_ids})}
         tot_by = Counter(cmap.get(c, '—') for c in all_ids)
+        net_of = {r.claim_id: float(r.initial_net or 0) for r in rows}        # remitted AED per claim (Dashboard basis)
+        net_by = Counter()
+        for c in all_ids: net_by[cmap.get(c, '—')] += net_of.get(c, 0.0)
         agg = defaultdict(lambda: {'n': 0, 'amt': 0.0, 'codes': Counter(), 'acts': Counter()})
         pairs = defaultdict(lambda: {'n': 0, 'amt': 0.0, 'codes': Counter()})
         for c, v in clin.items():
@@ -1601,7 +1582,7 @@ def get_denial_analysis(conn, fac_id):
                 pr['n'] += 1; pr['amt'] += v['act_amt'][ac]; pr['codes'][v['act_code'].get(ac, top_code)] += 1
         ranked = sorted(agg.items(), key=lambda kv: -kv[1]['amt'])
         clin_total = sum(v['amt'] for v in agg.values())
-        out['clinicians'] = [(cn, tot_by[cn], v['n'], v['n'] / tot_by[cn] * 100 if tot_by[cn] else 0, v['amt'],
+        out['clinicians'] = [(cn, tot_by[cn], v['n'], v['amt'] / net_by[cn] * 100 if net_by[cn] else 0, v['amt'],
                               v['codes'].most_common(1)[0][0], v['acts'].most_common(1)[0][0] if v['acts'] else '—')
                              for cn, v in ranked[:10]]
         top_pairs = sorted(pairs.items(), key=lambda kv: -kv[1]['amt'])[:8]
@@ -1610,7 +1591,7 @@ def get_denial_analysis(conn, fac_id):
         ordered = Counter()
         if svc_set:
             for o in conn.execute(text("""
-                SELECT COALESCE(NULLIF(TRIM(c.clinician_name), ''), c.clinician_id) AS cn, a.activity_code,
+                SELECT COALESCE(NULLIF(TRIM(c.clinician_id), ''), NULLIF(TRIM(c.clinician_name), '')) AS cn, a.activity_code,
                        COUNT(DISTINCT c.claim_id) AS n
                 FROM claims c JOIN claim_activities a ON a.claim_id_fk = c.id
                 WHERE c.facility_id = :fid AND c.resubmission_key = '' AND c.claim_id = ANY(:ids)
@@ -1659,14 +1640,14 @@ def get_denial_analysis(conn, fac_id):
         # Re-appeal recovery: services denied for medical necessity on the first remittance
         ra_lines = defaultdict(list)
         for o in conn.execute(text("""
-            SELECT r.claim_id, r.id AS ra_id, rad.activity_code, rad.denial_code,
+            SELECT r.claim_id, r.id AS ra_id, r.ra_date, rad.activity_code, rad.denial_code,
                    COALESCE(rad.net, 0) AS net, COALESCE(rad.paid_amount, 0) AS paid
             FROM remittances r JOIN remittance_activity_details rad ON rad.remittance_id_fk = r.id
             WHERE r.facility_id = :fid AND r.claim_id = ANY(:ids)"""), {'fid': fac_id, 'ids': all_ids}):
             ra_lines[o.claim_id].append(o)
         rec = defaultdict(lambda: [0.0, 0.0, 0.0])          # service -> [denied, re-appealed, recovered]
         for c, ls in ra_lines.items():
-            first = min(l.ra_id for l in ls)
+            first = min(ls, key=lambda l: (l.ra_date, l.ra_id)).ra_id      # first RA by RA date (DHPO)
             later_paid = Counter()
             for l in ls:
                 if l.ra_id != first: later_paid[str(l.activity_code).strip()] += float(l.paid)
@@ -1685,18 +1666,19 @@ def get_denial_analysis(conn, fac_id):
                                 f're-appealed and {tot_c / tot_r * 100:.0f}% of that was recovered.'
                                 if tot_d and tot_r else None)
         top3 = sum(v['amt'] for _, v in ranked[:3])
-        fac_rate = len(clin) / len(all_ids) * 100 if all_ids else 0
+        fac_net = sum(net_by.values())
+        fac_rate = clin_total / fac_net * 100 if fac_net else 0
         spec_of = lambda cn: CLINICIAN_NAMES.get(str(cn).strip().upper(), ('', ''))[1] or 'Unknown'
         sp_amt, sp_n, sp_tot, sp_acts = Counter(), Counter(), Counter(), defaultdict(Counter)
         for cn, v in agg.items():
             sp = spec_of(cn); sp_amt[sp] += v['amt']; sp_n[sp] += v['n']; sp_acts[sp].update(v['acts'])
-        for cn, t in tot_by.items(): sp_tot[spec_of(cn)] += t
+        for cn, t in net_by.items(): sp_tot[spec_of(cn)] += t
         if sp_amt:
             top_sp, top_amt = sp_amt.most_common(1)[0]
             share = top_amt / clin_total * 100 if clin_total else 0
             if top_sp != 'Unknown' and share >= 50:
-                rest_n = sum(sp_n.values()) - sp_n[top_sp]; rest_t = sum(sp_tot.values()) - sp_tot[top_sp]
-                rate = sp_n[top_sp] / sp_tot[top_sp] * 100 if sp_tot[top_sp] else 0
+                rest_n = sum(sp_amt.values()) - sp_amt[top_sp]; rest_t = sum(sp_tot.values()) - sp_tot[top_sp]
+                rate = sp_amt[top_sp] / sp_tot[top_sp] * 100 if sp_tot[top_sp] else 0
                 svc = ', '.join(activity_desc(a) for a, _ in sp_acts[top_sp].most_common(4))
                 cmp_txt = f' vs {rest_n / rest_t * 100:.1f}% for other specialties' if rest_t else ''
                 out['clin_pattern'] = (
@@ -1704,7 +1686,8 @@ def get_denial_analysis(conn, fac_id):
                     f'Main services: {svc}.')
         out['clin_summary'] = (
             f'{len(agg)} clinicians; the top 3 account for {top3 / clin_total * 100:.0f}% of the amount. '
-            f'{len(clin):,} of {len(all_ids):,} remitted claims ({fac_rate:.1f}%) had a medical-necessity denial.')
+            f'Clinical denials are AED {fmt(clin_total)} of AED {fmt(fac_net)} remitted ({fac_rate:.1f}%), on '
+            f'{len(clin):,} of {len(all_ids):,} remitted claims; denied after resubmissions, RA date = DHPO posted date.')
 
     for b, _, _ in BUCKETS:
         out['codes'][b] = sorted(
@@ -1822,13 +1805,13 @@ def _build_addendum_once(fcode, fname, summ, da, out_path, quiet=False):
         if da.get('clin_pattern'): story.append(P(f"<b>{da['clin_pattern']}</b>", 'small'))
         ctot = da['buckets']['clinical']['amount'] or 1
         story += [Sp(0.15*cm), mk(['Clinician', 'Denied (AED)', 'Share of clinical denials', 'Claims denied',
-                                   'Claims remitted', 'Claims-denied %', 'Top service'],
+                                   'Claims remitted', 'Clinical denial %', 'Top service'],
             [[P(clinician_label(cn, True), 'td'), P(fmt(a), 'td_r'), P(f'<b>{a / ctot * 100:.1f}%</b>', 'td_r'),
               P(str(n), 'td_r'), P(str(t), 'td_r'), P(f'{r:.1f}%', 'td_r'), svc(ac)]
              for cn, t, n, r, a, code, ac in da['clinicians']],
             [0.25, 0.13, 0.11, 0.10, 0.11, 0.10, 0.20])]
-        story.append(P('Share = part of the clinical denied amount. Claims-denied % = claims with a clinical denial '
-                       '÷ remitted claims (the report\'s Denial % is denied AED ÷ RA Net, so the two differ).', 'small'))
+        story.append(P('Share = part of the clinical denied amount. Clinical denial % = the clinician\'s clinical denied AED '
+                       '÷ their remitted AED (same basis as the report\'s Denial %: denied after resubmissions).', 'small'))
         if da['clin_pairs']:
             story.append(KeepTogether([Sp(0.3*cm), P('<b>Most-denied services per clinician</b>', 'small'),
                 P('Ranked by amount. Ordered = share of the clinician\'s visits that included the service, '
@@ -1939,10 +1922,10 @@ def build_addendum_word(fcode, fname, summ, da, out_path):
         doc.add_paragraph(da['clin_summary'])
         if da.get('clin_pattern'): doc.add_paragraph(da['clin_pattern']).runs[0].bold = True
         ctot = da['buckets']['clinical']['amount'] or 1
-        table(['Clinician', 'Denied (AED)', 'Share of clinical denials', 'Claims denied', 'Claims remitted', 'Denial rate', 'Top service'],
+        table(['Clinician', 'Denied (AED)', 'Share of clinical denials', 'Claims denied', 'Claims remitted', 'Clinical denial %', 'Top service'],
               [[clinician_label(cn, True), fmt(a), f'{a / ctot * 100:.1f}%', n, t, f'{r:.1f}%', sv(ac)]
                for cn, t, n, r, a, code, ac in da['clinicians']])
-        doc.add_paragraph('Share = part of the clinical denied amount. Denial rate = claims with a clinical denial ÷ remitted claims.')
+        doc.add_paragraph('Share = part of the clinical denied amount. Clinical denial % = the clinician\'s clinical denied AED ÷ their remitted AED (denied after resubmissions).')
         if da['clin_pairs']:
             doc.add_paragraph('Most-denied services per clinician').runs[0].bold = True
             doc.add_paragraph("Ranked by amount. Ordered = share of the clinician's visits that included the service, against the facility average.")

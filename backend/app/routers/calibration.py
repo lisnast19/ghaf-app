@@ -44,7 +44,7 @@ FINAL_CTE = """
                     COALESCE(net_amount, 0) AS net, gross_amount
              FROM claims WHERE facility_id = :fid
              ORDER BY facility_id, claim_id, submission_date DESC NULLS LAST, id DESC),
-    fd_r AS (SELECT r.id, r.facility_id, r.claim_id, r.remittance_date, COALESCE(r.paid_amount, 0) AS paid
+    fd_r AS (SELECT r.id, r.facility_id, r.claim_id, r.ra_date AS remittance_date, COALESCE(r.paid_amount, 0) AS paid
              FROM remittances r WHERE r.facility_id = :fid),
     fd_g AS (SELECT facility_id, claim_id, sum(paid) AS paid, max(remittance_date) AS last_ra, array_agg(id) AS ra_ids
              FROM fd_r GROUP BY 1, 2),
@@ -195,10 +195,10 @@ def _build_recall_rows(db: Session, facility_id: int, limit: int = 500,
     date_filter = ""
     params: dict = {"fid": facility_id, "lim": min(limit, 1000)}
     if date_from:
-        date_filter += " AND r.remittance_date >= :date_from"
+        date_filter += " AND r.ra_date >= :date_from"
         params["date_from"] = date_from
     if date_to:
-        date_filter += " AND r.remittance_date <= :date_to"
+        date_filter += " AND r.ra_date <= :date_to"
         params["date_to"] = date_to
 
     rows = db.execute(
@@ -208,7 +208,7 @@ def _build_recall_rows(db: Session, facility_id: int, limit: int = 500,
             c.encounter_start::date                              AS encounter_date,
             c.encounter_type,
             c.payer_id,
-            r.remittance_date,
+            r.ra_date AS remittance_date,
             r.ra_file_id,
             MAX(rax.source_filename)                             AS ra_file_name,
             r.gross_amount,
@@ -256,9 +256,9 @@ def _build_recall_rows(db: Session, facility_id: int, limit: int = 500,
           {date_filter}
         GROUP BY
             c.claim_id, c.encounter_start, c.encounter_type,
-            c.payer_id, r.remittance_date, r.ra_file_id,
+            c.payer_id, r.ra_date, r.ra_file_id,
             r.gross_amount, r.paid_amount, r.denial_amount
-        ORDER BY r.remittance_date DESC, r.denial_amount DESC
+        ORDER BY r.ra_date DESC, r.denial_amount DESC
         LIMIT :lim
         """),
         params,
@@ -510,7 +510,7 @@ ORIG_CTE = """
     oc_l AS (SELECT DISTINCT ON (claim_id) claim_id, raw_xml_id AS last_xml, submission_date AS last_sub
              FROM oc_all ORDER BY claim_id, submission_date DESC NULLS LAST, id DESC),
     oc_u AS (SELECT claim_id, count(*) FILTER (WHERE is_resub) AS used FROM oc_all GROUP BY 1),
-    oc_r AS (SELECT r.id, r.claim_id, r.remittance_date, COALESCE(r.paid_amount, 0) AS paid  -- every RA counts (ra_file_id is reused)
+    oc_r AS (SELECT r.id, r.claim_id, r.ra_date AS remittance_date, COALESCE(r.paid_amount, 0) AS paid  -- every RA counts (ra_file_id is reused)
              FROM remittances r WHERE r.facility_id = :fid),
     oc_g AS (SELECT claim_id, sum(paid) AS paid, max(remittance_date) AS last_ra, array_agg(id) AS ra_ids
              FROM oc_r GROUP BY 1),

@@ -176,8 +176,8 @@ def maternity_stats(db: Session):
 _HIST_SQL = text("""
 WITH r AS (
   SELECT DISTINCT ON (claim_id) id, claim_id FROM remittances
-  WHERE facility_id = :f AND remittance_date >= CURRENT_DATE - :days
-  ORDER BY claim_id, remittance_date, id)
+  WHERE facility_id = :f AND ra_date >= CURRENT_DATE - :days
+  ORDER BY claim_id, ra_date, id)
 SELECT upper(coalesce(nullif(c.receiver_id,''), c.payer_id)) AS rcv, upper(d.activity_code) AS code,
        (SELECT upper(x.diagnosis_code) FROM claim_diagnoses x WHERE x.claim_id_fk = c.id ORDER BY x.sequence_no LIMIT 1) AS pdx,
        c.id AS cid, coalesce(d.denial_code, '') AS den,
@@ -189,11 +189,11 @@ JOIN claims c ON c.facility_id = :f AND c.claim_id = r.claim_id AND c.resubmissi
 _LICENCE_SQL = text("""
 SELECT upper(a.clinician_id) AS doc, upper(coalesce(nullif(c.receiver_id,''), c.payer_id)) AS rcv,
        count(*) AS n, count(*) FILTER (WHERE d.denial_code = 'CLAI-012') AS den,
-       max(r.remittance_date) FILTER (WHERE d.denial_code = 'CLAI-012') AS last
+       max(r.ra_date) FILTER (WHERE d.denial_code = 'CLAI-012') AS last
 FROM remittances r JOIN remittance_activity_details d ON d.remittance_id_fk = r.id
 JOIN claims c ON c.facility_id = r.facility_id AND c.claim_id = r.claim_id AND c.resubmission_key = ''
 JOIN claim_activities a ON a.claim_id_fk = c.id AND a.activity_id = d.activity_id
-WHERE r.facility_id = :f AND r.remittance_date >= CURRENT_DATE - :days AND a.clinician_id IS NOT NULL
+WHERE r.facility_id = :f AND r.ra_date >= CURRENT_DATE - :days AND a.clinician_id IS NOT NULL
 GROUP BY 1, 2
 HAVING count(*) FILTER (WHERE d.denial_code = 'CLAI-012') >= :min_n
    AND count(*) FILTER (WHERE d.denial_code = 'CLAI-012') >= :min_rate * count(*)
@@ -442,10 +442,10 @@ def generate(db: Session, session_id: int) -> int:
 
     # NAS members already denied for a missing GP referral (any facility, last 12 months)
     gp_ref_members = {r.member_id: (r.last, r.n) for r in db.execute(text("""
-        SELECT c.member_id, max(r.remittance_date) last, count(*) n
+        SELECT c.member_id, max(r.ra_date) last, count(*) n
         FROM remittances r JOIN claims c ON c.facility_id = r.facility_id AND c.claim_id = r.claim_id
          AND c.resubmission_key = ''
-        WHERE r.remittance_date >= current_date - 365 AND r.tpa_comments ~* 'gp referral'
+        WHERE r.ra_date >= current_date - 365 AND r.tpa_comments ~* 'gp referral'
           AND coalesce(c.member_id, '') <> ''
           AND upper(coalesce(nullif(c.receiver_id, ''), c.payer_id)) = ANY(:rcv)
         GROUP BY 1"""), {"rcv": list(GP_REFERRAL_PAYERS)})}

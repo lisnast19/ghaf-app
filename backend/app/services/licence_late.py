@@ -21,12 +21,12 @@ REMARK = ("Clinician was eligible during the service date and resubmission was c
 
 _SQL = text("""
 WITH lastra AS (
-  SELECT DISTINCT ON (r.claim_id, d.activity_id) r.claim_id, d.activity_id, d.activity_code, r.remittance_date ra_date,
+  SELECT DISTINCT ON (r.claim_id, d.activity_id) r.claim_id, d.activity_id, d.activity_code, r.ra_date ra_date,
          d.net, d.paid_amount, d.denial_code,
          concat_ws(' ', nullif(d.denial_description, ''), nullif(r.denial_description, ''), nullif(r.tpa_comments, '')) reason
   FROM remittances r JOIN remittance_activity_details d ON d.remittance_id_fk = r.id
   WHERE r.facility_id = :f
-  ORDER BY r.claim_id, d.activity_id, r.remittance_date DESC, r.id DESC),
+  ORDER BY r.claim_id, d.activity_id, r.ra_date DESC, r.id DESC),
 lic AS (SELECT * FROM lastra WHERE reason ~* 'licen' AND paid_amount < net - 0.009),
 orig AS (SELECT DISTINCT ON (claim_id) * FROM claims
          WHERE facility_id = :f AND coalesce(resubmission_key, '') = '' AND claim_id IN (SELECT claim_id FROM lic)

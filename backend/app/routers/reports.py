@@ -821,7 +821,7 @@ def _build_claim_summary(db, facility_id, payer_id, encounter_type,
         # show the original denial reason (rank-1 RA) while financial cols stay blank.
         den_code  = ctx_rem.denial_code        or "" if ctx_rem else ""
         den_desc  = ctx_rem.denial_description or "" if ctx_rem else ""
-        ra_date   = _fmt_date(ctx_rem.remittance_date) if ctx_rem else ""
+        ra_date   = _fmt_date(ctx_rem.ra_date) if ctx_rem else ""
         # TAT always uses initial submission date (not resubmission date)
         init_sub_date = init_sub_map.get(
             (claim.facility_id, claim.claim_id), claim.submission_date
@@ -835,9 +835,9 @@ def _build_claim_summary(db, facility_id, payer_id, encounter_type,
                     tat = (_date.today() - init_sub_date).days
                 except Exception:
                     pass
-        elif ctx_rem and ctx_rem.remittance_date and init_sub_date:
+        elif ctx_rem and ctx_rem.ra_date and init_sub_date:
             try:
-                tat = (ctx_rem.remittance_date - init_sub_date).days
+                tat = (ctx_rem.ra_date - init_sub_date).days
             except Exception:
                 pass
 
@@ -1098,7 +1098,7 @@ WITH o AS (
   FROM claim_outcome(current_date) o JOIN claims c ON c.id = o.lid
   WHERE o.remitted AND {where}),
 cdw AS (SELECT * FROM o WHERE denied > 0.01),
-ra AS (SELECT r.id, r.facility_id, r.claim_id, r.remittance_date FROM remittances r JOIN cdw USING (facility_id, claim_id)),
+ra AS (SELECT r.id, r.facility_id, r.claim_id, r.ra_date AS remittance_date FROM remittances r JOIN cdw USING (facility_id, claim_id)),
 ln AS (
   SELECT cdw.cid, ad.activity_id, max(coalesce(ad.net, ad.gross, 0)) net, sum(coalesce(ad.paid_amount, 0)) paid,
          (array_agg(nullif(ad.denial_code, '') ORDER BY ra.remittance_date DESC, ra.id DESC)
@@ -1478,7 +1478,7 @@ def _build_remittance_activity(db, facility_id, payer_id, encounter_type,
             WHERE 1=1 {date_clauses}
         ), ranked AS (
             SELECT r.id, ROW_NUMBER() OVER (PARTITION BY r.facility_id, r.claim_id
-                                            ORDER BY r.remittance_date, r.id) AS ra_rank
+                                            ORDER BY r.ra_date, r.id) AS ra_rank
             FROM remittances r
             WHERE (r.facility_id, r.claim_id) IN (SELECT DISTINCT facility_id, claim_id FROM scoped)
         )
@@ -1710,7 +1710,7 @@ def _build_denial_query(db, facility_id, payer_id, encounter_type,
         if date_from or date_to:   # DHPO transaction (posted) date of the RA file
             q = q.filter(Remittance.raw_xml_id.in_(_posted_ids(date_from, date_to)))
 
-    rows = q.order_by(Remittance.remittance_date.desc(), Claim.claim_id).all()
+    rows = q.order_by(Remittance.ra_date.desc(), Claim.claim_id).all()
 
     wb = openpyxl.Workbook()
     ws = wb.active
@@ -1735,7 +1735,7 @@ def _build_denial_query(db, facility_id, payer_id, encounter_type,
             _fmt_date(claim.encounter_start),
             first_cpt or "",
             _f(claim.net_amount), _f(rem.paid_amount), _f(rem.denial_amount),
-            _fmt_date(rem.remittance_date),
+            _fmt_date(rem.ra_date),
             _fmt_date(claim.submission_date),
             rem.denial_code or "", "", "",
         ], alt=(row_idx % 2 == 0))
@@ -2567,7 +2567,7 @@ def _build_claim_summary_v2(db, facility_id, payer_id, encounter_type,
         den_code     = (latest_rem.denial_code        or "") if latest_rem else ""
         den_desc     = (latest_rem.denial_description or "") if latest_rem else ""
         tpa_comments = (latest_rem.tpa_comments       or "") if latest_rem else ""
-        ra_date_val  = _fmt_date(latest_rem.remittance_date) if latest_rem else ""
+        ra_date_val  = _fmt_date(latest_rem.ra_date) if latest_rem else ""
         pay_ref      = latest_rem.ra_file_id     if latest_rem else ""
         settle_dt    = _fmt_date(latest_rem.remittance_date) if latest_rem else ""
         id_payer     = latest_rem.claim_id_payer if latest_rem else ""
@@ -2580,9 +2580,9 @@ def _build_claim_summary_v2(db, facility_id, payer_id, encounter_type,
                 tat = (_date.today() - init_date).days
             except Exception:
                 pass
-        elif latest_rem and latest_rem.remittance_date and init_date:
+        elif latest_rem and latest_rem.ra_date and init_date:
             try:
-                tat = (latest_rem.remittance_date - init_date).days
+                tat = (latest_rem.ra_date - init_date).days
             except Exception:
                 pass
 
@@ -3079,7 +3079,7 @@ def _build_claim_cycle_v2(db, facility_id, payer_id, encounter_type,
                 r.denial_description,
                 r.claim_status_ra,
                 r.tpa_comments,
-                r.remittance_date,
+                r.ra_date AS remittance_date,
                 rx.source_filename AS ra_file,
                 ROW_NUMBER() OVER (
                     PARTITION BY r.facility_id, r.claim_id
@@ -3566,7 +3566,7 @@ def _build_remittance_activity_v2(db, facility_id, payer_id, encounter_type,
         SELECT r.id,
                ROW_NUMBER() OVER (
                    PARTITION BY r.facility_id, r.claim_id
-                   ORDER BY r.remittance_date, r.id
+                   ORDER BY r.ra_date, r.id
                ) AS ra_rank
         FROM remittances r
         JOIN claims c ON c.facility_id = r.facility_id AND c.claim_id = r.claim_id
@@ -4933,7 +4933,7 @@ def _build_denial_scrub_report(
             r.facility_id,
             r.claim_id,
             r.payer_id,
-            r.remittance_date,
+            r.ra_date AS remittance_date,
             r.ra_file_id,
             rax.source_filename      AS ra_file_name,
             r.tpa_comments           AS claim_tpa_comment,
@@ -4986,7 +4986,7 @@ def _build_denial_scrub_report(
         LEFT JOIN raw_xml_store rax ON rax.id = r.raw_xml_id
         LEFT JOIN scrub_per_claim sc ON sc.raw_xml_id = c.raw_xml_id
                                     AND sc.claim_id   = c.claim_id
-        ORDER BY r.remittance_date DESC, r.ra_file_id, r.claim_id, rad.id
+        ORDER BY r.ra_date DESC, r.ra_file_id, r.claim_id, rad.id
     """
 
     rows = db.execute(_text(sql), params).fetchall()
@@ -5016,7 +5016,7 @@ def _build_denial_scrub_report(
                 c2.member_id,
                 rad2.activity_code,
                 c2.encounter_start::date AS billed_date,
-                r2.remittance_date       AS paid_date,
+                r2.ra_date       AS paid_date,
                 COALESCE(rad2.paid_amount, 0) AS paid_amount
             FROM remittance_activity_details rad2
             JOIN remittances r2 ON r2.id = rad2.remittance_id_fk
@@ -5029,8 +5029,8 @@ def _build_denial_scrub_report(
             ) c2 ON c2.facility_id = r2.facility_id AND c2.claim_id = r2.claim_id
             WHERE c2.member_id     = ANY(:mids)
               AND rad2.activity_code = ANY(:acts)
-              AND r2.remittance_date >= CURRENT_DATE - INTERVAL '180 days'
-            ORDER BY r2.remittance_date DESC
+              AND r2.ra_date >= CURRENT_DATE - INTERVAL '180 days'
+            ORDER BY r2.ra_date DESC
         """
         freq_rows = db.execute(
             _text(freq_sql),
@@ -5084,7 +5084,7 @@ def _build_denial_scrub_report(
             SELECT DISTINCT ON (c3.claim_id)
                 c3.claim_id,
                 c3.encounter_start::date        AS enc_date,
-                MAX(r3.remittance_date)
+                MAX(r3.ra_date)
                     OVER (PARTITION BY c3.claim_id) AS paid_date
             FROM claims c3
             LEFT JOIN remittances r3

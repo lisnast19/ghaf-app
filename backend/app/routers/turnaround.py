@@ -6,7 +6,7 @@ turnaround.py — Payer turnaround & overdue claims.
 
 One row per claim (facility_id, claim_id). Submission date = FIRST submission (resubmissions don't reset the clock for
 turnaround); amount / payer = latest submission. Remitted = at least one remittances row for the claim; turnaround =
-first remittance_date on/after the first in-window submission minus that submission (a claim whose only RAs
+first ra_date on/after the first in-window submission minus that submission (a claim whose only RAs
 predate it — an older claim resubmitted in the window — counts as remitted but has no turnaround). Overdue = no RA at all and current_date - latest submission_date > days. GHAF-001 (demo) is excluded.
 
 SN 03/2019 (eClaimLink Claim Cycle Standardisation):
@@ -54,9 +54,9 @@ WITH c AS (
     AND facility_id NOT IN (SELECT id FROM facilities WHERE facility_code = 'GHAF-001')
   GROUP BY 1, 2),
 r AS (
-  SELECT c.facility_id, c.claim_id, min(r.remittance_date) FILTER (WHERE r.remittance_date >= c.first_sub) first_ra
+  SELECT c.facility_id, c.claim_id, min(r.ra_date) FILTER (WHERE r.ra_date >= c.first_sub) first_ra
   FROM c JOIN remittances r ON r.facility_id = c.facility_id AND r.claim_id = c.claim_id
-   AND r.remittance_date >= CAST(:d0 AS date) - 730
+   AND r.ra_date >= CAST(:d0 AS date) - 730
   GROUP BY 1, 2),
 x AS (
   SELECT c.*, r.claim_id IS NOT NULL remitted, r.first_ra,
@@ -112,9 +112,9 @@ WITH rs AS (
     AND (CAST(:f AS int) IS NULL OR facility_id = :f)
     AND facility_id NOT IN (SELECT id FROM facilities WHERE facility_code = 'GHAF-001')),
 y AS (
-  SELECT rs.*, (SELECT min(r.remittance_date) FROM remittances r
+  SELECT rs.*, (SELECT min(r.ra_date) FROM remittances r
                 WHERE r.facility_id = rs.facility_id AND r.claim_id = rs.claim_id
-                  AND r.remittance_date >= rs.sub) ra
+                  AND r.ra_date >= rs.sub) ra
   FROM rs)
 SELECT facility_id, receiver_id, payer_id, count(*) rs_n, count(ra) rs_ra,
        count(*) FILTER (WHERE ra - sub <= 30) rs_w30,

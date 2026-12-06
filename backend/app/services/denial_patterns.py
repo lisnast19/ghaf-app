@@ -51,7 +51,7 @@ _SETUP = [
                           x.submission_date DESC NULLS LAST, x.id DESC),
     rs AS (SELECT x.facility_id, x.claim_id, min(x.submission_date) first_resub
            FROM claims x JOIN c USING (facility_id, claim_id) WHERE x.resubmission_key <> '' GROUP BY 1, 2),
-    r AS (SELECT r.id, r.facility_id, r.claim_id, r.remittance_date FROM remittances r JOIN c USING (facility_id, claim_id)),
+    r AS (SELECT r.id, r.facility_id, r.claim_id, r.ra_date AS remittance_date FROM remittances r JOIN c USING (facility_id, claim_id)),
     g AS (SELECT r.facility_id, r.claim_id, ad.activity_id, sum(coalesce(ad.paid_amount, 0)) paid,
                  max(ad.activity_code) ract, max(coalesce(ad.net, ad.gross, 0)) rnet,
                  min(r.remittance_date) first_ra, max(r.remittance_date) last_ra,

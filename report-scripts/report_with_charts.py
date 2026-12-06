@@ -1068,7 +1068,7 @@ def get_denial_analysis(conn, fac_id):
                    (ARRAY_AGG(r.id           ORDER BY r.id DESC))[1]  AS last_ra_id,
                    (ARRAY_AGG(r.denial_code  ORDER BY r.id DESC))[1]  AS last_code,
                    (ARRAY_AGG(r.tpa_comments ORDER BY r.id DESC))[1]  AS last_tpa,
-                   (ARRAY_AGG(r.remittance_date ORDER BY r.id DESC))[1] AS last_ra_date
+                   (ARRAY_AGG(r.ra_date ORDER BY r.ra_date DESC, r.id DESC))[1] AS last_ra_date
             FROM remittances r JOIN initial i USING (facility_id, claim_id)
             WHERE r.facility_id = ANY(:fid)
             GROUP BY r.facility_id, r.claim_id),

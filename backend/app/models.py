@@ -475,6 +475,7 @@ class Remittance(Base):
     claim_id_payer     : Mapped[Optional[str]]  = mapped_column(String(100))
     payer_id           : Mapped[str]            = mapped_column(String(50), nullable=False)
     remittance_date    : Mapped[date]           = mapped_column(Date, nullable=False)
+    ra_date            : Mapped[Optional[date]] = mapped_column(Date)   # DHPO TransactionDate of the RA file (set by DB trigger); remittance_date = settlement date
     ra_file_id         : Mapped[Optional[str]]  = mapped_column(String(100))
     gross_amount       : Mapped[Optional[Decimal]] = mapped_column(Numeric(12, 2))
     net_amount         : Mapped[Optional[Decimal]] = mapped_column(Numeric(12, 2))

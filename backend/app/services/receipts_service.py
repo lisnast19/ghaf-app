@@ -200,7 +200,7 @@ class ReceiptsService:
         # Also pull remittances without raw_xml_id (EXCEL_HISTORICAL) — tagged as DHPO
         rows_no_raw = (
             self.db.query(
-                Remittance.remittance_date.label("ra_date"),
+                Remittance.ra_date.label("ra_date"),
                 Remittance.payer_id,
                 Remittance.paid_amount,
                 Remittance.denial_amount,
@@ -212,8 +212,8 @@ class ReceiptsService:
             .filter(
                 Remittance.facility_id == facility_id,
                 Remittance.raw_xml_id.is_(None),
-                Remittance.remittance_date >= date_from,
-                Remittance.remittance_date <= date_to,
+                Remittance.ra_date >= date_from,
+                Remittance.ra_date <= date_to,
                 Remittance.source_channel == "EXCEL_HISTORICAL",
             )
             .all()

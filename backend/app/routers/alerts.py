@@ -166,7 +166,7 @@ def _denial10(db: Session, ids, d0: date, d1: date):
                      greatest(coalesce(ad.net, 0) - coalesce(ad.paid_amount, 0), 0) amt
               FROM remittances r JOIN c USING (facility_id, claim_id)
               JOIN remittance_activity_details ad ON ad.remittance_id_fk = r.id
-              ORDER BY r.facility_id, r.claim_id, ad.activity_id, r.remittance_date DESC, r.id DESC)
+              ORDER BY r.facility_id, r.claim_id, ad.activity_id, r.ra_date DESC, r.id DESC)
         SELECT facility_id, denial_code, sum(amt) amt FROM l WHERE coalesce(denial_code, '') <> '' AND amt > 0.01
         GROUP BY 1, 2
     """), {"d0": d0, "d1": d1x, "ids": list(ids)}):
@@ -231,11 +231,11 @@ def _compute(db: Session, today: date) -> dict:  # today can be set in the past 
     start = _month_start(today, 6)     # 6 months of history for the usual rate
     rows = db.execute(text("""
         WITH r AS (
-          SELECT DISTINCT ON (facility_id, claim_id) facility_id, remittance_date d, net_amount net,
+          SELECT DISTINCT ON (facility_id, claim_id) facility_id, ra_date d, net_amount net,
                  paid_amount paid
           FROM remittances
-          WHERE remittance_date >= :start AND facility_id = ANY(:ids) AND net_amount > 0
-          ORDER BY facility_id, claim_id, remittance_date, id)
+          WHERE ra_date >= :start AND facility_id = ANY(:ids) AND net_amount > 0
+          ORDER BY facility_id, claim_id, ra_date, id)
         SELECT facility_id,
                CASE WHEN d >= :recent THEN 'recent' ELSE to_char(d, 'YYYY-MM') END bucket,
                sum(net) net, sum(greatest(net - coalesce(paid, 0), 0)) denied, count(*) n
@@ -270,12 +270,12 @@ def _compute(db: Session, today: date) -> dict:  # today can be set in the past 
     wk_start = wk_end - timedelta(days=6)
     rows = db.execute(text("""
         WITH r AS (
-          SELECT id, facility_id, claim_id, remittance_date, EXISTS (SELECT 1 FROM claims x WHERE x.facility_id = remittances.facility_id
+          SELECT id, facility_id, claim_id, ra_date, EXISTS (SELECT 1 FROM claims x WHERE x.facility_id = remittances.facility_id
                          AND x.claim_id = remittances.claim_id
                          AND x.resubmission_key IN ('internal complaint', 'correction', 'reconciliation')
-                         AND x.submission_date::date < remittances.remittance_date::date) AS redenied
+                         AND x.submission_date::date < remittances.ra_date::date) AS redenied
           FROM remittances
-          WHERE remittance_date BETWEEN :b0 AND :e AND facility_id = ANY(:ids)),
+          WHERE ra_date BETWEEN :b0 AND :e AND facility_id = ANY(:ids)),
         c AS (
           SELECT DISTINCT ON (c.facility_id, c.claim_id) c.facility_id, c.claim_id,
                  coalesce(nullif(c.receiver_id, ''), c.payer_id) rec
@@ -283,9 +283,9 @@ def _compute(db: Session, today: date) -> dict:  # today can be set in the past 
             ON k.facility_id = c.facility_id AND k.claim_id = c.claim_id
           ORDER BY c.facility_id, c.claim_id, c.submission_date)
         SELECT c.rec, d.denial_code code, r.facility_id,
-               CASE WHEN r.remittance_date >= :w0 THEN -1
-                    ELSE ((:w0 - r.remittance_date) - 1) / 7 END wk,
-               r.redenied, min(r.remittance_date) first_ra,
+               CASE WHEN r.ra_date >= :w0 THEN -1
+                    ELSE ((:w0 - r.ra_date) - 1) / 7 END wk,
+               r.redenied, min(r.ra_date) first_ra,
                count(*) n, sum(greatest(coalesce(d.net, 0) - coalesce(d.paid_amount, 0), 0)) amt
         FROM remittance_activity_details d
         JOIN r ON r.id = d.remittance_id_fk
@@ -352,20 +352,20 @@ def _compute(db: Session, today: date) -> dict:  # today can be set in the past 
     if today.day >= 5:
         rows = db.execute(text("""
             WITH r AS (
-              SELECT id, facility_id, claim_id, remittance_date, EXISTS (SELECT 1 FROM claims x WHERE x.facility_id = remittances.facility_id
+              SELECT id, facility_id, claim_id, ra_date, EXISTS (SELECT 1 FROM claims x WHERE x.facility_id = remittances.facility_id
                          AND x.claim_id = remittances.claim_id
                          AND x.resubmission_key IN ('internal complaint', 'correction', 'reconciliation')
-                         AND x.submission_date::date < remittances.remittance_date::date) AS redenied
+                         AND x.submission_date::date < remittances.ra_date::date) AS redenied
               FROM remittances
-              WHERE remittance_date >= :s AND remittance_date < :t AND facility_id = ANY(:ids)),
+              WHERE ra_date >= :s AND ra_date < :t AND facility_id = ANY(:ids)),
             c AS (
               SELECT DISTINCT ON (c.facility_id, c.claim_id) c.facility_id, c.claim_id,
                      coalesce(nullif(c.receiver_id, ''), c.payer_id) rec
               FROM claims c JOIN (SELECT DISTINCT facility_id, claim_id FROM r) k
                 ON k.facility_id = c.facility_id AND k.claim_id = c.claim_id
               ORDER BY c.facility_id, c.claim_id, c.submission_date)
-            SELECT r.facility_id, c.rec, d.denial_code code, (r.remittance_date >= :m0) cur, r.redenied,
-                   min(r.remittance_date) first_ra,
+            SELECT r.facility_id, c.rec, d.denial_code code, (r.ra_date >= :m0) cur, r.redenied,
+                   min(r.ra_date) first_ra,
                    count(*) n, sum(greatest(coalesce(d.net, 0) - coalesce(d.paid_amount, 0), 0)) amt
             FROM remittance_activity_details d
             JOIN r ON r.id = d.remittance_id_fk
@@ -836,12 +836,12 @@ def _compute(db: Session, today: date) -> dict:  # today can be set in the past 
             AND facility_id = ANY(:ids)
           GROUP BY 1, 2),
         r AS (
-          SELECT DISTINCT ON (facility_id, claim_id) facility_id, claim_id, remittance_date, net_amount, paid_amount
-          FROM remittances WHERE remittance_date >= :s AND facility_id = ANY(:ids)
-          ORDER BY facility_id, claim_id, remittance_date, id)
+          SELECT DISTINCT ON (facility_id, claim_id) facility_id, claim_id, ra_date, net_amount, paid_amount
+          FROM remittances WHERE ra_date >= :s AND facility_id = ANY(:ids)
+          ORDER BY facility_id, claim_id, ra_date, id)
         SELECT c.facility_id, to_char(c.sub, 'YYYY-MM') m, count(*) n,
-               count(*) FILTER (WHERE r.remittance_date - c.sub <= CASE WHEN c.em THEN 7 ELSE 45 END) ra45,
-               count(*) FILTER (WHERE c.em AND (r.claim_id IS NULL OR r.remittance_date - c.sub > 7)) em_breach,
+               count(*) FILTER (WHERE r.ra_date - c.sub <= CASE WHEN c.em THEN 7 ELSE 45 END) ra45,
+               count(*) FILTER (WHERE c.em AND (r.claim_id IS NULL OR r.ra_date - c.sub > 7)) em_breach,
                count(*) FILTER (WHERE r.claim_id IS NULL) no_ra,
                coalesce(sum(c.net) FILTER (WHERE r.claim_id IS NULL), 0) no_ra_amt,
                sum(r.paid_amount) paid, sum(r.net_amount) FILTER (WHERE r.claim_id IS NOT NULL) rnet
@@ -1114,14 +1114,14 @@ def alert_lines_xlsx(
         days = 30
     rows = db.execute(text("""
         WITH r AS (
-          SELECT r.id, r.facility_id, r.claim_id, r.remittance_date::date ra, r.tpa_comments,
+          SELECT r.id, r.facility_id, r.claim_id, r.ra_date::date ra, r.tpa_comments,
                  EXISTS (SELECT 1 FROM claims x WHERE x.facility_id = r.facility_id AND x.claim_id = r.claim_id
                            AND x.resubmission_key IN ('internal complaint', 'correction', 'reconciliation')
-                           AND x.submission_date::date < r.remittance_date::date) redenied,
+                           AND x.submission_date::date < r.ra_date::date) redenied,
                  EXISTS (SELECT 1 FROM claims x WHERE x.facility_id = r.facility_id AND x.claim_id = r.claim_id
                            AND x.resubmission_key = 'reconciliation') recon
           FROM remittances r
-          WHERE r.remittance_date >= :s AND (CAST(:fid AS int) IS NULL OR r.facility_id = :fid)),
+          WHERE r.ra_date >= :s AND (CAST(:fid AS int) IS NULL OR r.facility_id = :fid)),
         c AS (
           SELECT DISTINCT ON (c.facility_id, c.claim_id) c.facility_id, c.claim_id, c.member_id, c.patient_id,
                  c.submission_date::date first_sub,
@@ -1180,15 +1180,15 @@ _CL_L_SQL = """
                FROM claims x JOIN o USING (facility_id, claim_id) WHERE x.resubmission_key IN ('', 'correction')
                ORDER BY x.facility_id, x.claim_id, (x.resubmission_key = 'correction') DESC,
                         x.submission_date DESC NULLS LAST, x.id DESC),
-        ra AS (SELECT r.id, r.facility_id, r.claim_id, r.remittance_date, r.tpa_comments FROM remittances r JOIN o USING (facility_id, claim_id)),
+        ra AS (SELECT r.id, r.facility_id, r.claim_id, r.ra_date, r.tpa_comments FROM remittances r JOIN o USING (facility_id, claim_id)),
         g AS (SELECT ra.facility_id, ra.claim_id, ad.activity_id, max(ad.activity_code) ract,
                      max(coalesce(ad.net, ad.gross, 0)) rnet, sum(coalesce(ad.paid_amount, 0)) paid,
-                     (array_agg(nullif(ad.denial_code, '') ORDER BY ra.remittance_date DESC, ra.id DESC)
+                     (array_agg(nullif(ad.denial_code, '') ORDER BY ra.ra_date DESC, ra.id DESC)
                         FILTER (WHERE nullif(ad.denial_code, '') IS NOT NULL))[1] code,
-                     (array_agg(coalesce(ad.denial_description, '') ORDER BY ra.remittance_date DESC, ra.id DESC)
+                     (array_agg(coalesce(ad.denial_description, '') ORDER BY ra.ra_date DESC, ra.id DESC)
                         FILTER (WHERE nullif(ad.denial_code, '') IS NOT NULL))[1] reason,
-                     max(ra.remittance_date)::date last_ra,
-                     (array_agg(ra.tpa_comments ORDER BY ra.remittance_date DESC, ra.id DESC))[1] remark
+                     max(ra.ra_date)::date last_ra,
+                     (array_agg(ra.tpa_comments ORDER BY ra.ra_date DESC, ra.id DESC))[1] remark
               FROM ra JOIN remittance_activity_details ad ON ad.remittance_id_fk = ra.id GROUP BY 1, 2, 3),
         l0 AS (
           SELECT o.facility_id, o.claim_id, coalesce(fs.id, o.lid) cpk, o.enc, o.member_id, o.rec, o.cden,
@@ -1325,7 +1325,7 @@ def _facility_denial_lines(db, facility_id: int, month: str):
                  upper(coalesce(nullif(receiver_id, ''), payer_id)) payer
           FROM claims WHERE facility_id = :f AND encounter_start >= :d0 AND encounter_start < :d1
           ORDER BY facility_id, claim_id, submission_date DESC NULLS LAST, id DESC),
-        ras AS (SELECT r.claim_id, min(r.remittance_date::date) first_ra, max(r.remittance_date::date) last_ra
+        ras AS (SELECT r.claim_id, min(r.ra_date::date) first_ra, max(r.ra_date::date) last_ra
                 FROM remittances r JOIN c USING (facility_id, claim_id) GROUP BY 1),
         rs AS (SELECT x.claim_id, max(x.submission_date::date) last_resub FROM claims x JOIN c USING (facility_id, claim_id)
                WHERE x.resubmission_key <> '' GROUP BY 1),
@@ -1333,7 +1333,7 @@ def _facility_denial_lines(db, facility_id: int, month: str):
                      greatest(coalesce(ad.net, 0) - coalesce(ad.paid_amount, 0), 0) amt, r.tpa_comments
               FROM remittances r JOIN c USING (facility_id, claim_id)
               JOIN remittance_activity_details ad ON ad.remittance_id_fk = r.id
-              ORDER BY r.claim_id, ad.activity_id, r.remittance_date DESC, r.id DESC)
+              ORDER BY r.claim_id, ad.activity_id, r.ra_date DESC, r.id DESC)
         SELECT c.claim_id, c.enc, l.activity_code act, coalesce(nullif(a.clinician_id, ''), c.clinician_id) clin,
                (SELECT d.diagnosis_code FROM claim_diagnoses d WHERE d.claim_id_fk = c.id
                 ORDER BY (d.diagnosis_type ILIKE ANY (ARRAY['principal','primary'])) DESC, d.sequence_no NULLS LAST LIMIT 1) dx,

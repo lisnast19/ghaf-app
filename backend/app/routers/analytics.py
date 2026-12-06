@@ -344,7 +344,7 @@ WITH ca AS (   -- the shared claim-cycle calculation (services/claim_cycle.py); 
   SELECT * FROM claim_outcome(current_date) WHERE {fwhere} AND {dwhere}),
 k AS (SELECT facility_id, claim_id FROM ca),
 ra AS (   -- every RA row (RA file ids are reused across a claim's RAs)
-  SELECT r.id, r.facility_id, r.claim_id, coalesce(r.paid_amount, 0) paid, r.remittance_date,
+  SELECT r.id, r.facility_id, r.claim_id, coalesce(r.paid_amount, 0) paid, r.ra_date AS remittance_date,
          nullif(r.denial_code, '') dcode, r.denial_description ddesc, coalesce(r.net_amount, 0) rnet
   FROM remittances r JOIN k USING (facility_id, claim_id)),
 cc AS (
@@ -794,7 +794,7 @@ def operations_report(
     by_status = [{"status": r.claim_status, "count": r.count} for r in status_rows]
 
     remits_q = _remits_with_claims(db, f)
-    avg_turnaround = remits_q.with_entities(func.avg(Remittance.remittance_date - Claim.submission_date)).scalar()
+    avg_turnaround = remits_q.with_entities(func.avg(Remittance.ra_date - Claim.submission_date)).scalar()
     avg_turnaround_days = round(float(avg_turnaround), 1) if avg_turnaround is not None else 0
 
     monthly_rows = (

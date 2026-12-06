@@ -10,7 +10,7 @@ codes and rule precision for one facility. This router adds:
       Per denial code: volume, denied amount, matching scrubber rules / presub queries /
       resub playbook entries — or "no rule" (a rule gap).
 
-Read only. Month = RA remittance_date month. Payer = original claim's receiver (TPA), else claim payer,
+Read only. Month = RA ra_date month. Payer = original claim's receiver (TPA), else claim payer,
 else RA payer_id (RA payer_id is mostly 'UNKNOWN'). Denied amount = (net, else gross) − paid, floored at 0.
 Test facility GHAF-001 is always excluded.
 """
@@ -116,7 +116,7 @@ def _month_start(months_back: int) -> date:
 # re-denials are analysed on the Resubmission outcomes tab.
 _REDENIED = ("EXISTS (SELECT 1 FROM claims x WHERE x.facility_id = r.facility_id AND x.claim_id = r.claim_id "
              "AND x.resubmission_key IN ('internal complaint', 'correction', 'reconciliation') "
-             "AND x.submission_date::date < r.remittance_date::date)")
+             "AND x.submission_date::date < r.ra_date::date)")
 STAGES = ("new", "redenied", "all")
 
 
@@ -125,7 +125,7 @@ def _stage_sql(stage: str) -> str:
 
 
 _AGG_SQL = """
-SELECT to_char(r.remittance_date, 'YYYY-MM') AS month,
+SELECT to_char(r.ra_date, 'YYYY-MM') AS month,
        upper(coalesce(nullif(c.receiver_id, ''), nullif(c.payer_id, ''), r.payer_id)) AS payer,
        max(coalesce(nullif(c.receiver_name, ''), c.payer_name)) AS payer_name,
        d.denial_code                         AS code,
@@ -136,7 +136,7 @@ SELECT to_char(r.remittance_date, 'YYYY-MM') AS month,
 FROM remittances r
 JOIN remittance_activity_details d ON d.remittance_id_fk = r.id
 LEFT JOIN claims c ON c.facility_id = r.facility_id AND c.claim_id = r.claim_id AND c.resubmission_key = ''
-WHERE r.remittance_date >= :since
+WHERE r.ra_date >= :since
   AND r.facility_id NOT IN (SELECT id FROM facilities WHERE facility_code = 'GHAF-001')
   AND d.denial_code IS NOT NULL AND d.denial_code <> ''
   {fac} {payer} {stage}
@@ -157,16 +157,16 @@ WITH o AS (
   WHERE o.denied > 0.01
     AND o.facility_id NOT IN (SELECT id FROM facilities WHERE facility_code = 'GHAF-001') {cfac} {cpayer}),
 cdw AS (SELECT * FROM o WHERE enc0 >= :d0 AND enc0 < :d1),
-ra AS (SELECT r.id, r.facility_id, r.claim_id, r.remittance_date, r.denial_description, r.tpa_comments FROM remittances r JOIN cdw USING (facility_id, claim_id)),
+ra AS (SELECT r.id, r.facility_id, r.claim_id, r.ra_date, r.denial_description, r.tpa_comments FROM remittances r JOIN cdw USING (facility_id, claim_id)),
 ln AS (
   SELECT cdw.cid, ad.activity_id, max(coalesce(ad.net, ad.gross, 0)) net, sum(coalesce(ad.paid_amount, 0)) paid,
          max(upper(coalesce(ad.activity_code, ''))) act,
          (array_agg(coalesce(nullif(ad.denial_description, ''), nullif(ra.denial_description, ''), ra.tpa_comments, '')
-                    ORDER BY ra.remittance_date DESC, ra.id DESC)
+                    ORDER BY ra.ra_date DESC, ra.id DESC)
             FILTER (WHERE nullif(ad.denial_code, '') IS NOT NULL))[1] reason,
-         (array_agg(nullif(ad.denial_code, '') ORDER BY ra.remittance_date DESC, ra.id DESC)
+         (array_agg(nullif(ad.denial_code, '') ORDER BY ra.ra_date DESC, ra.id DESC)
             FILTER (WHERE nullif(ad.denial_code, '') IS NOT NULL))[1] code,
-         (array_agg(ad.denial_description ORDER BY ra.remittance_date DESC, ra.id DESC)
+         (array_agg(ad.denial_description ORDER BY ra.ra_date DESC, ra.id DESC)
             FILTER (WHERE nullif(ad.denial_code, '') IS NOT NULL))[1] descr
   FROM cdw JOIN ra USING (facility_id, claim_id)
   JOIN remittance_activity_details ad ON ad.remittance_id_fk = ra.id
@@ -186,12 +186,12 @@ GROUP BY 1, 2, 4 {gextra}
 _MONTH_RATE_SQL = {
     "new": """
 WITH r AS (
-  SELECT DISTINCT ON (r.facility_id, r.claim_id) r.facility_id, r.claim_id, r.remittance_date d,
+  SELECT DISTINCT ON (r.facility_id, r.claim_id) r.facility_id, r.claim_id, r.ra_date d,
          coalesce(r.net_amount, 0) net, coalesce(r.paid_amount, 0) paid
   FROM remittances r
-  WHERE r.remittance_date >= :since AND r.net_amount > 0
+  WHERE r.ra_date >= :since AND r.net_amount > 0
     AND r.facility_id NOT IN (SELECT id FROM facilities WHERE facility_code = 'GHAF-001') {fac}
-  ORDER BY r.facility_id, r.claim_id, r.remittance_date, r.id)
+  ORDER BY r.facility_id, r.claim_id, r.ra_date, r.id)
 SELECT to_char(d, 'YYYY-MM') AS month, sum(net) AS remitted, sum(greatest(net - paid, 0)) AS denied
 FROM r {payer} GROUP BY 1""",
     "all": """
@@ -467,21 +467,21 @@ WITH cdw AS (
   FROM claim_outcome(current_date) o JOIN claims c ON c.id = o.lid
   WHERE o.denied > 0.01 AND o.enc0 >= :since AND o.enc0 < :until
     AND o.facility_id NOT IN (SELECT id FROM facilities WHERE facility_code = 'GHAF-001') {ofac} {payer}),
-ra AS (SELECT r.id, r.facility_id, r.claim_id, r.remittance_date, r.tpa_comments, r.payer_id
+ra AS (SELECT r.id, r.facility_id, r.claim_id, r.ra_date, r.tpa_comments, r.payer_id
        FROM remittances r JOIN cdw USING (facility_id, claim_id)),
 ln AS (
   SELECT cdw.cid, ad.activity_id, max(coalesce(ad.net, ad.gross, 0)) net, sum(coalesce(ad.paid_amount, 0)) paid,
          max(ad.activity_code) activity_code, max(ad.activity_type) activity_type,
-         (array_agg(nullif(ad.denial_code, '') ORDER BY ra.remittance_date DESC, ra.id DESC)
+         (array_agg(nullif(ad.denial_code, '') ORDER BY ra.ra_date DESC, ra.id DESC)
             FILTER (WHERE nullif(ad.denial_code, '') IS NOT NULL))[1] code,
-         (array_agg(ra.id ORDER BY ra.remittance_date DESC, ra.id DESC)
+         (array_agg(ra.id ORDER BY ra.ra_date DESC, ra.id DESC)
             FILTER (WHERE nullif(ad.denial_code, '') IS NOT NULL))[1] rid
   FROM cdw JOIN ra USING (facility_id, claim_id)
   JOIN remittance_activity_details ad ON ad.remittance_id_fk = ra.id
   GROUP BY 1, 2),
 lu AS (SELECT *, greatest(net - paid, 0) un FROM ln WHERE code IS NOT NULL),
 s AS (SELECT cid, sum(un) tot, count(*) n FROM lu GROUP BY 1)
-SELECT lu.rid, cdw.facility_id, f.facility_name, cdw.claim_id, ra.remittance_date, ra.tpa_comments,
+SELECT lu.rid, cdw.facility_id, f.facility_name, cdw.claim_id, ra.ra_date, ra.tpa_comments,
        upper(coalesce(nullif(c.receiver_id, ''), nullif(c.payer_id, ''), ra.payer_id)) payer,
        c.payer_id ins, c.member_id, c.encounter_start::date enc,
        lu.activity_id, lu.activity_code, lu.activity_type,
@@ -677,7 +677,7 @@ def drilldown(
         "patterns": _patterns(db, rows, fid, payer, month, d0, d1), "stage": "all",
         "payers": pays, "facilities": facs,
         "samples": [{"facility_name": r["facility_name"], "claim_id": r["claim_id"],
-                     "ra_date": r["remittance_date"].isoformat(), "payer": r["payer"], "insurer": r["ins"],
+                     "ra_date": r["ra_date"].isoformat(), "payer": r["payer"], "insurer": r["ins"],
                      "activity_code": r["activity_code"], "activity": r["adesc"], "clinician": r["clin"],
                      "diagnosis": r["dx"], "amount": round(r["amt"], 2), "comment": r["tpa_comments"]}
                     for r in samples],
@@ -732,7 +732,7 @@ def drilldown_xlsx(
     sheet(wb.create_sheet("All denied lines"),
           ["Facility", "Claim ID", "RA date", "Receiver / TPA", "Insurer", "Member ID", "Encounter", "Activity ID",
            "Activity code", "Activity", "Clinician", "Principal diagnosis", "Denied AED", "Comment theme", "TPA comment"],
-          [[r["facility_name"], r["claim_id"], r["remittance_date"].isoformat(), r["payer"], r["ins"], r["member_id"],
+          [[r["facility_name"], r["claim_id"], r["ra_date"].isoformat(), r["payer"], r["ins"], r["member_id"],
             r["enc"].isoformat() if r["enc"] else None, r["activity_id"], r["activity_code"], r["adesc"], r["clin"],
             r["dx"], round(r["amt"], 2), " | ".join(r["themes"]), r["tpa_comments"]] for r in rows])
     about = wb.create_sheet("About")
@@ -762,13 +762,13 @@ WITH rs AS (
 pre AS (
   SELECT DISTINCT ON (r.facility_id, r.claim_id) r.id, r.facility_id, r.claim_id
   FROM remittances r JOIN rs USING (facility_id, claim_id)
-  WHERE r.remittance_date::date <= rs.rsd
-  ORDER BY r.facility_id, r.claim_id, r.remittance_date DESC, r.id DESC),
+  WHERE r.ra_date::date <= rs.rsd
+  ORDER BY r.facility_id, r.claim_id, r.ra_date DESC, r.id DESC),
 post AS (
   SELECT DISTINCT ON (r.facility_id, r.claim_id) r.id, r.facility_id, r.claim_id, r.tpa_comments
   FROM remittances r JOIN rs USING (facility_id, claim_id)
-  WHERE r.remittance_date::date >= rs.rsd
-  ORDER BY r.facility_id, r.claim_id, r.remittance_date, r.id),
+  WHERE r.ra_date::date >= rs.rsd
+  ORDER BY r.facility_id, r.claim_id, r.ra_date, r.id),
 c0 AS (
   SELECT DISTINCT ON (c.facility_id, c.claim_id) c.facility_id, c.claim_id,
          upper(coalesce(nullif(c.receiver_id, ''), nullif(c.payer_id, ''))) payer,

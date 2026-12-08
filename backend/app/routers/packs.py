@@ -63,14 +63,14 @@ class PackJob(Base):
 # ── Catalogue ────────────────────────────────────────────────────────────────
 # section, label, script, fields the page asks for
 CATALOG = {
-    "monthly":        {"section": "performance", "label": "Monthly pack",
-                       "help": "Performance report, AR ageing & resubmission tracker, clinician scorecards",
+    "monthly":        {"section": "performance", "label": "Ageing report pack",
+                       "help": "AR ageing report (PDF) and ageing claims Excel with payer-wise sheet — claims awaiting RA",
                        "fields": ["month"]},
     "submission":     {"section": "performance", "label": "Monthly submission report",
                        "help": "Claims submitted for a treatment month, H1, H2, FY or a custom month range",
                        "fields": ["month", "sub_period"]},   # "month" keeps older built pages working
     "quarterly":      {"section": "performance", "label": "Quarterly report",
-                       "help": "Quarter or full year (DHA eClaimLink facilities)",
+                       "help": "Quarter or full year (DHA eClaimLink facilities), with clinician scorecards",
                        "fields": ["quarter"]},
     "half_yearly":    {"section": "performance", "label": "Half-yearly / FY report",
                        "help": "H1, H2, FY or a custom month range; denial addendum added when denials exceed 10%",

@@ -46,7 +46,9 @@ def _detect_root_tag(xml_str: str) -> str:
 
 # DHA XML uses numeric codes for activity type; map to the string values the DB expects
 _ACTIVITY_TYPE_MAP = {
-    "1": "CPT", "2": "HCPCS", "3": "Dental", "4": "Drug", "5": "Service",
+    # DHA codes (checked against claim files 8 Dec 2026): 3 CPT, 4 HCPCS, 5 Drug, 6 Dental (CDT),
+    # 8 Service = DHA service list (DSL: 9, 9.01, 10.02 ...), 9 IR-DRG (no own type; kept as Service)
+    "3": "CPT", "4": "HCPCS", "5": "Drug", "6": "Dental", "8": "Service", "9": "Service",
     "CPT": "CPT", "HCPCS": "HCPCS", "Dental": "Dental", "Drug": "Drug", "Service": "Service",
 }
 _ALLOWED_ACTIVITY_TYPES = frozenset(_ACTIVITY_TYPE_MAP.values())

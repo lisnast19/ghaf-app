@@ -315,10 +315,11 @@ def flush(raw_conn, activity_tuples: list, clinician_updates: list) -> None:
 # Process one file
 # ---------------------------------------------------------------------------
 def _clinician_id_from_name(name: str | None) -> str:
-    if not name or not str(name).strip():
-        return "UNKNOWN"
-    digest = abs(hash(str(name).strip().upper())) % (10 ** 8)
-    return f"CLN{digest:08d}"
+    from .services.clinician_resolver import placeholder_id
+    return placeholder_id(name)
+
+
+_RESOLVER = None   # set per run in process_file (services/clinician_resolver.py)
 
 
 def _ensure_claim(raw_conn, fac_id: int, claim_id_str: str,
@@ -341,8 +342,13 @@ def _ensure_claim(raw_conn, fac_id: int, claim_id_str: str,
     from datetime import datetime as _dt
     clin_name = str(get_col(row, col_map, "clinician_name") or "").strip() or None
     clin_id_raw = str(get_col(row, col_map, "clinician_id") or "").strip() or None
-    clin_id = clin_id_raw if (clin_id_raw and clin_id_raw.upper().startswith("DHA-P-")) \
-              else _clinician_id_from_name(clin_name)
+    from .services.clinician_resolver import is_real_licence
+    if is_real_licence(clin_id_raw):
+        clin_id = clin_id_raw
+    elif _RESOLVER is not None:
+        clin_id = _RESOLVER.resolve(fac_id, clin_name)
+    else:
+        clin_id = _clinician_id_from_name(clin_name)
 
     params = {
         "facility_id":    fac_id,
@@ -392,6 +398,9 @@ def process_file(raw_conn, path: str, claim_lookup: dict,
     wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
     ws = wb.active
 
+    global _RESOLVER
+    from .services.clinician_resolver import from_raw, is_real_licence
+    _RESOLVER = from_raw(raw_conn)
     col_map = detect_col_map(ws)
     if not col_map or "claim_id" not in col_map:
         print(f"  WARNING: Could not detect required column (claim_id) in {path}, skipping.", flush=True)
@@ -463,9 +472,9 @@ def process_file(raw_conn, path: str, claim_lookup: dict,
 
         activity_tuples.append(act)
 
-        # Backfill real DHA-P-XXXXXX clinician ID if available
+        # Backfill the real clinician licence (DHA-P, MOHD, HPL, Riayati D-number ...) over a placeholder
         new_clin = str(get_col(row, col_map, "clinician_id") or "").strip()
-        if new_clin and new_clin.upper().startswith("DHA-P-"):
+        if is_real_licence(new_clin):
             if not current_clinician or current_clinician.startswith("CLN"):
                 clinician_updates.append((new_clin, db_id))
                 claim_lookup[(fac_id, claim_id_str)] = (db_id, new_clin)

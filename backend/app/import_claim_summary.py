@@ -189,10 +189,9 @@ def slugify_code(name: str, used_codes: set) -> str:
 
 
 def clinician_id_from_name(name) -> str:
-    if not name or not str(name).strip():
-        return "UNKNOWN"
-    digest = abs(hash(str(name).strip().upper())) % (10 ** 8)
-    return f"CLN{digest:08d}"
+    """Placeholder ID for a name with no known licence (see services/clinician_resolver.py)."""
+    from .services.clinician_resolver import placeholder_id
+    return placeholder_id(name)
 
 
 # ---------------------------------------------------------------------------
@@ -274,7 +273,17 @@ def get_or_create_facility(db, cache, used_codes, facility_name: str) -> int:
 # ---------------------------------------------------------------------------
 # Row → tuple builders
 # ---------------------------------------------------------------------------
-def build_claim_tuple(data: dict, facility_id: int):
+def _clinician_id(resolver, facility_id, value):
+    """Licence if the cell holds one; else a certain lookup by name (resolver); else a CLN placeholder."""
+    from .services.clinician_resolver import looks_like_licence
+    if looks_like_licence(value):
+        return str(value).strip().upper()
+    if resolver is not None:
+        return resolver.resolve(facility_id, value)
+    return clinician_id_from_name(value)
+
+
+def build_claim_tuple(data: dict, facility_id: int, resolver=None):
     claim_id = (extract(data, "claim_id") or "").strip()
     if not claim_id:
         return None
@@ -297,7 +306,7 @@ def build_claim_tuple(data: dict, facility_id: int):
         (str(extract(data, "member_id") or claim_id))[:100],
         (str(extract(data, "payer_id") or "UNKNOWN"))[:50],
         extract(data, "payer_name") or None,
-        clinician_id_from_name(extract(data, "clinician_name")),
+        _clinician_id(resolver, facility_id, extract(data, "clinician_name")),
         extract(data, "clinician_name") or None,
         extract(data, "receiver_id") or None,
         extract(data, "receiver_name") or None,
@@ -424,6 +433,8 @@ def process_file(db, path: str, cache, used_codes, limit=None):
     print(f"  Format detected: {fmt_label} (data from row {data_start_row}, "
           f"{len(col_map)} fields mapped)", flush=True)
 
+    from .services.clinician_resolver import from_session
+    resolver = from_session(db)
     claim_tuples: list = []
     remit_tuples: list = []
     total = 0
@@ -446,7 +457,7 @@ def process_file(db, path: str, cache, used_codes, limit=None):
 
         facility_id = get_or_create_facility(db, cache, used_codes, facility_name)
 
-        c = build_claim_tuple(data, facility_id)
+        c = build_claim_tuple(data, facility_id, resolver)
         if c is None:
             skipped += 1
             continue
@@ -463,6 +474,7 @@ def process_file(db, path: str, cache, used_codes, limit=None):
 
     flush(db, claim_tuples, remit_tuples)
     wb.close()
+    print(f"  Clinician IDs from names: {resolver.summary()}", flush=True)
     print(f"Done {path}: {total} rows imported, {skipped} skipped.", flush=True)
     return total, skipped
 

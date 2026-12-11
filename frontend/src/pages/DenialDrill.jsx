@@ -105,7 +105,7 @@ export default function DenialDrill({ code, payer, facilityId, month, dateFrom, 
       <aside className="h-full w-full max-w-3xl overflow-y-auto bg-white p-6 shadow-xl" onClick={e => e.stopPropagation()}>
         <div className="flex items-start justify-between gap-3">
           <div>
-            <p className="gh-eyebrow">Why {code}? · {month ? `treated ${month}` : "whole period"}{payer ? ` · ${payer}` : ""}</p>
+            <p className="gh-eyebrow">Why {code}? · {month ? `treated ${month}` : dateFrom ? `treated ${dateFrom} – ${dateTo || "today"}` : "whole period"}{payer ? ` · ${payer}` : ""}</p>
             <h2 className="text-xl font-semibold text-ink">{d?.description || code}</h2>
           </div>
           <div className="flex gap-2">
@@ -137,7 +137,7 @@ export default function DenialDrill({ code, payer, facilityId, month, dateFrom, 
             <Bars title="TPA reasons (comment themes)" rows={d.themes} label={r => r.theme} />
             <Bars title="Services denied" rows={d.activities} label={r => r.activity_code} sub={r => r.description} />
             <div className="grid gap-6 md:grid-cols-2">
-              <Bars title="Clinicians" rows={d.clinicians} label={r => r.clinician_id} sub={r => r.name} />
+              <Bars title="Clinicians" rows={d.clinicians} label={r => r.name || r.clinician_id} sub={r => (r.name ? r.clinician_id : null)} />
               <Bars title="Principal diagnosis" rows={d.diagnoses} label={r => r.diagnosis} />
             </div>
             <div className="grid gap-6 md:grid-cols-2">

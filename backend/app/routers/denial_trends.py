@@ -561,7 +561,7 @@ def _patterns(db, rows, fid, payer, month, d0, d1, top_n=12):
             "denial_rate_pct": round(min(100.0, 100 * amt / a_b), 1) if a_b > 0.005 else None,
             "remark": (example or "")[:200] if example else None,
             "remark_lines": ex_theme[0][1] if ex_theme else 0,
-            "clinician": clin[0][0] if clin else None,
+            "clinician": (_clin_name(clin[0][0]) or clin[0][0]) if clin else None,
             "clinician_share_pct": round(100 * clin[0][1] / amt) if clin and amt > 0.005 else None,
         })
     return out
@@ -581,6 +581,15 @@ def comment_theme(txt: Optional[str]) -> Optional[str]:
     t = re.sub(r"^(tag|ref|reference|claim|auth|approval) ?#?$", "", t).strip()
     return t[:160] if len(t) >= 4 else None
 
+
+
+def _clin_name(lic, own=None):
+    """Clinician name: the claim's own name, else the eClaimLink clinician list, else ''."""
+    if (own or "").strip():
+        return own.strip()
+    from ..services.resub_worklist import norm_licence
+    from .analytics import _clinician_directory
+    return _clinician_directory().get(norm_licence(lic or ""), ("", ""))[0]
 
 def _month_range(month: Optional[str], d0, d1):
     if month:
@@ -656,7 +665,7 @@ def drilldown(
     acts = [{"activity_code": t["key"], "description": t["example"]["adesc"], "type": t["example"]["activity_type"],
              "lines": t["lines"], "claims": t["claims"], "amount": t["amount"], "share_pct": t["share_pct"]}
             for t in _top(rows, lambda r: r["activity_code"], 10)]
-    clins = [{"clinician_id": t["key"], "name": t["example"]["clin_name"], "lines": t["lines"],
+    clins = [{"clinician_id": t["key"], "name": _clin_name(t["key"], t["example"]["clin_name"]), "lines": t["lines"],
               "claims": t["claims"], "amount": t["amount"], "share_pct": t["share_pct"]}
              for t in _top(rows, lambda r: r["clin"], 10)]
     dxs = [{"diagnosis": t["key"], "lines": t["lines"], "claims": t["claims"], "amount": t["amount"],
@@ -678,7 +687,7 @@ def drilldown(
         "payers": pays, "facilities": facs,
         "samples": [{"facility_name": r["facility_name"], "claim_id": r["claim_id"],
                      "ra_date": r["ra_date"].isoformat(), "payer": r["payer"], "insurer": r["ins"],
-                     "activity_code": r["activity_code"], "activity": r["adesc"], "clinician": r["clin"],
+                     "activity_code": r["activity_code"], "activity": r["adesc"], "clinician": _clin_name(r["clin"], r["clin_name"]) or r["clin"],
                      "diagnosis": r["dx"], "amount": round(r["amt"], 2), "comment": r["tpa_comments"]}
                     for r in samples],
     }

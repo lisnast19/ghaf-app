@@ -725,7 +725,8 @@ export default function Alerts() {
       )}
       {clin && (clin.type === "denial_rate_10" ? <FacilityDenialPanel a={clin} onClose={() => setClin(null)} /> : <ClinicianPanel a={clin} onClose={() => setClin(null)} />)}
       {drill && <DenialDrill code={drill.code} payer={drill.payer} facilityId={drill.facility_id || ""}
-        month={new Date().toISOString().slice(0, 7)} onClose={() => setDrill(null)} />}
+        dateFrom={(() => { const t = new Date(); return new Date(t.getFullYear(), t.getMonth() - 5, 1).toLocaleDateString("en-CA"); })()}
+        onClose={() => setDrill(null)} />}
     </div>
   );
 }

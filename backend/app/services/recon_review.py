@@ -180,6 +180,21 @@ def review(db: Session, fid: int, items: List[dict]) -> None:
         {"f": fid, "ids": ids})}
     for x in rec:
         x["orig_net"] = orig.get((x["claim_id"], str(x["activity_id"])))
+    # prior approval code on the activity line (any submission of the claim) when the claim header has none
+    act_auth = {(r.claim_id, str(r.activity_id)): r.auth for r in db.execute(text(
+        """SELECT c.claim_id, a.activity_id, max(nullif(trim(a.authorization_id), '')) auth
+           FROM claims c JOIN claim_activities a ON a.claim_id_fk = c.id
+           WHERE c.facility_id = :f AND c.claim_id = ANY(:ids) GROUP BY 1, 2"""), {"f": fid, "ids": ids}) if r.auth}
+    for x in rec:
+        if not (x.get("authorization_id") or "").strip():
+            x["authorization_id"] = act_auth.get((x["claim_id"], str(x["activity_id"])))
+    # first resubmission's comment (what the facility already told the payer)
+    first_rs = {r.claim_id: (r.resubmission_comment or "").strip() for r in db.execute(text(
+        """SELECT DISTINCT ON (claim_id) claim_id, resubmission_comment FROM claims
+           WHERE facility_id = :f AND claim_id = ANY(:ids) AND resubmission_key NOT IN ('', 'reconciliation')
+           ORDER BY claim_id, submission_date, id"""), {"f": fid, "ids": ids})}
+    for x in rec:
+        x["initial_resub_comment"] = " ".join(first_rs.get(x["claim_id"], "").split()) or None
 
     lic_cache: Dict[tuple, dict] = {}
     for x in rec:
@@ -194,7 +209,32 @@ def review(db: Session, fid: int, items: List[dict]) -> None:
                                   db.execute(_LIC_SQL, {"f": fid, "clin": f.clinician_id, "d": f.encounter_start})}
             lic_paid = lic_cache[key]
         _review_one(x, f, desc.get((x["claim_id"], x["activity_id"])) or "", paid, lic_paid)
+        _evidence_already_sent(x)
         _partial_write_off(x)
+
+
+_EVIDENCE = [   # (pattern in the first resubmission comment, what was sent) — first match wins
+    (re.compile(r"elig|elegib|coverage|policy"), "proof of eligibility"),
+    (re.compile(r"detail(ed)?\s+medical\s+re?port"), "detailed medical report"),
+    (re.compile(r"medical\s+re?port|re?ports?\b|notes?\s+(are\s+|is\s+)?attach|attach|enclos"), "requested medical reports"),
+]
+
+
+def _evidence_already_sent(x: dict) -> None:
+    """A 'Needs facility check' line whose first resubmission already sent the evidence (eligibility proof, medical
+    report ...) goes back to the payer for reconciliation (added 12 Dec 2026)."""
+    if x.get("recon_route") != "Needs facility check":
+        return
+    if x.get("category") == "Prior approval" and not x.get("authorization_id"):
+        return   # no approval code: documents alone do not recover an approval denial
+    rc = (x.get("initial_resub_comment") or "").lower()
+    what = next((w for rx, w in _EVIDENCE if rx.search(rc)), None)
+    if not what:
+        return
+    _verdict(x, "Medium", RECON,
+             f"The first resubmission already sent the {what} (\"{(x.get('initial_resub_comment') or '')[:120]}\") and "
+             f"the payer denied again — take it up with the payer.",
+             f"The {what} {'were' if what.endswith('s') else 'was'} sent with the earlier resubmission; kindly settle on a B to B basis.")
 
 
 def _partial_write_off(x: dict) -> None:

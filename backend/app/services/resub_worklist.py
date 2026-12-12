@@ -976,7 +976,7 @@ def to_workbook(facility_name: str, data: dict, audience: str = "ghaf"):
         cols = [("Claim ID", "claim_id"), ("Activity ID", "activity_id"), ("Denied / Claimed Activities", "denied_of"),
                 ("Treatment Date", "treatment_date"), ("RA Date", "ra_date"), ("Receiver", "receiver"), ("Payer", "payer"), ("Member ID", "member_id"),
                 ("Auth ID", "authorization_id"), ("Clinician", "clinician"), ("Activity Code", "activity_code"),
-                ("Denial Code", "denial_code"), ("Denial Reason", "denial_reason"), ("Denied (AED)", "denied"),
+                ("Denial Code", "denial_code"), ("Denial Reason", "denial_reason"), ("Initial Resubmission Comment", "initial_resub_comment"), ("Denied (AED)", "denied"),
                 ("Category", "category"), ("Recoverability", "recon_recoverability"), ("Why", "recon_why"),
                 ("Claim Valid Until (24 months)", "valid_until"),
                 ("Suggested Remark to Payer", "recon_remark"),
@@ -1009,8 +1009,8 @@ def to_workbook(facility_name: str, data: dict, audience: str = "ghaf"):
         cols = [("Route", "recon_route"), ("Recoverability", "recon_recoverability"), ("Recommended Action", "recon_outcome"),
                 ("Why", "recon_why"), ("Claim ID", "claim_id"), ("Activity ID", "activity_id"),
                 ("Treatment Date", "treatment_date"), ("RA Date", "ra_date"), ("Receiver", "receiver"), ("Payer", "payer"),
-                ("Clinician", "clinician"), ("Activity Code", "activity_code"), ("Denial Code", "denial_code"),
-                ("Denial Reason", "denial_reason"), ("Denied (AED)", "denied"), ("Category", "category"),
+                ("Auth ID", "authorization_id"), ("Clinician", "clinician"), ("Activity Code", "activity_code"), ("Denial Code", "denial_code"),
+                ("Denial Reason", "denial_reason"), ("Initial Resubmission Comment", "initial_resub_comment"), ("Denied (AED)", "denied"), ("Category", "category"),
                 ("Suggested Remark to Payer", "recon_remark"), ("Status", "status"), ("Facility Reply", "facility_reply")]
         recon_all = [x for x in items if x["bucket"] == "reconciliation"]
         order = {"Recover from payer": 0, "Needs facility check": 1, "Recover from member": 2, "Write-off": 3}

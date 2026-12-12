@@ -270,7 +270,8 @@ WITH den AS (
          d.activity_id, d.activity_code,
          COALESCE(NULLIF(d.denial_code,''), r.denial_code) AS denial_code,
          COALESCE(NULLIF(d.denial_description,''), r.denial_description) AS denial_desc,
-         GREATEST(COALESCE(d.net,0) - COALESCE(d.paid_amount,0), 0) AS denied
+         GREATEST(COALESCE(d.net,0) - COALESCE(d.paid_amount,0), 0) AS denied,
+         COALESCE(d.net,0) AS line_net, COALESCE(d.paid_amount,0) AS line_paid
   FROM remittances r
   JOIN remittance_activity_details d ON d.remittance_id_fk = r.id
   LEFT JOIN raw_xml_store rxd ON rxd.id = r.raw_xml_id   -- RA date = DHPO posted date
@@ -691,7 +692,7 @@ def build_worklist(db: Session, fid: int, window: int = WINDOW_DAYS, recon_histo
             "activity_code": r.activity_code, "denial_code": code,
             "denial_reason": (r.denial_desc or r.tpa_comments or "")[:400],
             "_full_reason": " ~ ".join(dict.fromkeys(x.strip() for x in (r.denial_desc, r.tpa_comments) if x and x.strip())),
-            "denied": round(denied, 2), "recovery_pct": round(p * 100), "expected_recovery": exp,
+            "denied": round(denied, 2), "line_net": float(r.line_net or 0), "line_paid": float(r.line_paid or 0), "recovery_pct": round(p * 100), "expected_recovery": exp,
             "category": pb.category if pb else "Other", "owner": owner,
             "facility_role": pb.facility_role if pb else None,
             "route": "Reconciliation" if reconciliation else "Resubmission",

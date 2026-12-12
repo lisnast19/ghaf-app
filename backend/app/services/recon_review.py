@@ -173,6 +173,14 @@ def review(db: Session, fid: int, items: List[dict]) -> None:
                                         "d0": min(starts) - timedelta(days=365)}):
             paid[(r.member_id, r.code)].append((r.encounter_start, r.claim_id))
 
+    # original billed net per line (first submission) — the resubmission RA shows only the balance
+    orig = {(r.claim_id, str(r.activity_id)): float(r.net or 0) for r in db.execute(text(
+        """SELECT c.claim_id, a.activity_id, max(a.net) net FROM claims c JOIN claim_activities a ON a.claim_id_fk = c.id
+           WHERE c.facility_id = :f AND c.resubmission_key = '' AND c.claim_id = ANY(:ids) GROUP BY 1, 2"""),
+        {"f": fid, "ids": ids})}
+    for x in rec:
+        x["orig_net"] = orig.get((x["claim_id"], str(x["activity_id"])))
+
     lic_cache: Dict[tuple, dict] = {}
     for x in rec:
         f = facts.get(x["claim_id"])
@@ -186,6 +194,24 @@ def review(db: Session, fid: int, items: List[dict]) -> None:
                                   db.execute(_LIC_SQL, {"f": fid, "clin": f.clinician_id, "d": f.encounter_start})}
             lic_paid = lic_cache[key]
         _review_one(x, f, desc.get((x["claim_id"], x["activity_id"])) or "", paid, lic_paid)
+        _partial_write_off(x)
+
+
+def _partial_write_off(x: dict) -> None:
+    """Partly paid line headed for the payer: the payer paid most of it and the small balance is a tariff / co-pay /
+    rounding difference — not worth mutual negotiation, so propose write-off (added 12 Dec 2026)."""
+    if x.get("recon_route") != "Recover from payer":
+        return
+    net = x.get("orig_net") or x.get("line_net") or 0
+    pd = max(net - x["denied"], 0)
+    if net > 0 and pd >= PARTIAL_PAID_SHARE * net:
+        _cat(x, "Partial payment — small balance", "Payer paid most of the line")
+        _verdict(x, "Low", WRITE_OFF,
+                 f"Payer paid AED {pd:,.2f} of AED {net:,.2f} on this line; the AED {x['denied']:,.2f} balance is a "
+                 "tariff / co-pay / rounding difference, not worth mutual negotiation.", None)
+
+
+PARTIAL_PAID_SHARE = 0.5   # payer paid at least half the line → the small balance is not worth negotiating
 
 
 def _review_one(x: dict, f, adesc: str, paid, lic_paid: Optional[dict] = None) -> None:

@@ -149,7 +149,7 @@ export default function ResubWorklist() {
   const canEditPlaybook = ["admin", "billing_manager"].includes(user?.role);
 
   useEffect(() => {
-    apiClient.get("/facilities").then(r => setFacilities(Array.isArray(r.data) ? r.data : [])).catch(() => {});
+    apiClient.get("/facilities").then(r => setFacilities((Array.isArray(r.data) ? r.data : []).filter(f => f.facility_code !== "GHAF-001"))).catch(() => {});
     load(facilityId);
     apiClient.get("/resub/playbook").then(r => setPlaybook(r.data)).catch(() => {});
   }, []);

@@ -110,7 +110,11 @@ def _payers(payer) -> Optional[tuple]:
 
 
 def _l(t):
-    return list(t) if t else None
+    if t is None or t == "" or t == ():
+        return None
+    if isinstance(t, (int, str)):  # single id / code from older callers (e.g. calibration)
+        return [t]
+    return list(t) or None
 
 
 def _period(date_from: Optional[date], date_to: Optional[date]):

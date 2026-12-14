@@ -208,7 +208,8 @@ WITH den AS (
          GREATEST(COALESCE(d.net,0) - COALESCE(d.paid_amount,0),0) AS denied
   FROM remittances r JOIN remittance_activity_details d ON d.remittance_id_fk = r.id
   LEFT JOIN raw_xml_store rxd ON rxd.id = r.raw_xml_id   -- RA date = DHPO posted date
-  WHERE r.facility_id = :f AND COALESCE(rxd.submission_date::date, r.remittance_date) >= :since
+  WHERE r.facility_id = :f AND r.ra_date >= :since   -- ra_date (trigger-maintained) = the COALESCE below; lets the index be used
+    AND COALESCE(rxd.submission_date::date, r.remittance_date) >= :since
     AND COALESCE(d.net,0) - COALESCE(d.paid_amount,0) > 0.009
 ), later AS (
   SELECT den.*, (SELECT SUM(COALESCE(d2.paid_amount,0)) FROM remittances r2
@@ -275,7 +276,8 @@ WITH den AS (
   FROM remittances r
   JOIN remittance_activity_details d ON d.remittance_id_fk = r.id
   LEFT JOIN raw_xml_store rxd ON rxd.id = r.raw_xml_id   -- RA date = DHPO posted date
-  WHERE r.facility_id = :f AND COALESCE(rxd.submission_date::date, r.remittance_date) >= :since
+  WHERE r.facility_id = :f AND r.ra_date >= :since   -- ra_date (trigger-maintained) = the COALESCE below; lets the index be used
+    AND COALESCE(rxd.submission_date::date, r.remittance_date) >= :since
     AND COALESCE(d.net,0) - COALESCE(d.paid_amount,0) > 0.009
 )
 SELECT den.*,

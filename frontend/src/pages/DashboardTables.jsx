@@ -30,7 +30,7 @@ const top = (rows, key) => [...(rows || [])].sort((a, b) => Number(b[key] || 0) 
 const hintTop = (rows) => ((rows || []).length > TOP ? `Top ${TOP} of ${rows.length} by amount` : null);
 
 export default function DashboardTables({ tab, facilityId, range }) {
-  const filters = { date_from: range.from, date_to: range.to, ...(facilityId ? { facility_id: facilityId } : {}) };
+  const filters = { date_from: range.from, date_to: range.to, ...(facilityId ? { facility_ids: String(facilityId) } : {}) };
   const { data, error, loading } = useAnalyticsReport(ENDPOINT[tab], filters);
 
   if (loading) {

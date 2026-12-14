@@ -2,8 +2,8 @@ import { useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import apiClient from "../api/client";
 import { useAuth } from "../context/AuthContext";
-import { readFacility, saveFacility } from "../utils/facility";
-import useFacilityDefault from "../hooks/useFacilityDefault";
+import { saveFacility } from "../utils/facility";
+import MultiSelect, { toParam } from "../components/MultiSelect";
 
 const fmtMoney = (n) => (n == null ? "—" : Number(n).toLocaleString("en-GB", { minimumFractionDigits: 2, maximumFractionDigits: 2 }));
 const fmtNum = (n) => (n == null ? "—" : Number(n).toLocaleString("en-GB"));
@@ -38,8 +38,9 @@ export default function Turnaround() {
   const [facilities, setFacilities] = useState([]);
   const [params] = useSearchParams();
   // a link (e.g. from Facility alerts) can name the facility: ?facility_id=7; otherwise the last one used
-  const [facilityId, setFacilityId] = useState(() => (isAdmin ? (params.get("facility_id") ?? readFacility("")) : String(user?.facility_id || "")));
-  const isSuperAdmin = useFacilityDefault(facilities, facilityId, setFacilityId);
+  // [] = all facilities the user may see (default); a link can still name some: ?facility_id=7 or 7,9
+  const [facilityIds, setFacilityIds] = useState(() => (params.get("facility_id") || "").split(",").filter(Boolean));
+  const facilityId = toParam(facilityIds) || "";
   const [months, setMonths] = useState(6);
   const [days, setDays] = useState(45);
   const [daysInput, setDaysInput] = useState("45");
@@ -62,7 +63,7 @@ export default function Turnaround() {
   }, [isAdmin]);
 
   useEffect(() => {
-    if (isAdmin && facilityId) saveFacility(facilityId);
+    if (isAdmin && facilityIds.length === 1) saveFacility(facilityIds[0]);
     setLoadingS(true); setError(null);
     const q = new URLSearchParams({ months: String(months), days: String(days) });
     if (facilityId) q.set("facility_id", facilityId);
@@ -102,7 +103,7 @@ export default function Turnaround() {
   })();
 
   const t = summary?.total;
-  const showFacility = !facilityId;
+  const showFacility = facilityIds.length !== 1;
   const applyDays = () => {
     const n = parseInt(daysInput, 10);
     if (n >= 1 && n <= 730) setDays(n); else setDaysInput(String(days));
@@ -130,10 +131,9 @@ export default function Turnaround() {
         {isAdmin && (
           <label className="flex flex-col gap-1 text-xs text-slate-600">
             Facility
-            <select className="gh-input min-w-[240px]" value={facilityId} onChange={(e) => { setFacilityId(e.target.value); setPayer(""); }}>
-              {isSuperAdmin && <option value="">All facilities</option>}
-              {facilities.map((f) => <option key={f.id} value={f.id}>{f.facility_name}</option>)}
-            </select>
+            <MultiSelect className="min-w-[240px]" allLabel="All facilities" value={facilityIds}
+                         options={facilities.map((f) => ({ value: String(f.id), label: f.facility_name }))}
+                         onChange={(v) => { setFacilityIds(v); setPayer(""); }} />
           </label>
         )}
         <label className="flex flex-col gap-1 text-xs text-slate-600">

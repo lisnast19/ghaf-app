@@ -5,6 +5,7 @@ import { localISODate } from "../utils/format";
 import { useAuth } from "../context/AuthContext";
 import { readFacility, saveFacility } from "../utils/facility";
 import { confirmDialog } from "../utils/notify";
+import MultiSelect from "../components/MultiSelect";
 
 const statusColors = {
   success: "gh-chip-paid",
@@ -201,8 +202,8 @@ export default function Jobs() {
   const [expandedRow,  setExpandedRow]  = useState(null);   // log id with expanded error
 
   // Filters for log table
-  const [filterType,   setFilterType]   = useState("");
-  const [filterStatus, setFilterStatus] = useState("");
+  const [filterType,   setFilterType]   = useState([]);   // [] = all
+  const [filterStatus, setFilterStatus] = useState([]);   // [] = all
 
   // Load facilities
   useEffect(() => {
@@ -365,8 +366,8 @@ export default function Jobs() {
 
   // Derived: filtered logs
   const filteredLogs = logs.filter(l => {
-    if (filterType   && l.fetch_type !== filterType)   return false;
-    if (filterStatus && l.status     !== filterStatus)  return false;
+    if (filterType.length   && !filterType.includes(l.fetch_type)) return false;
+    if (filterStatus.length && !filterStatus.includes(l.status))   return false;
     return true;
   });
 
@@ -525,16 +526,10 @@ export default function Jobs() {
             {running.length > 0 && <span className="ml-2 animate-pulse text-xs font-normal text-ghaf-600">● refreshing</span>}
           </h2>
           <div className="flex flex-wrap items-center gap-2">
-            <select aria-label="Job type" value={filterType} onChange={e => setFilterType(e.target.value)}
-              className="gh-input px-3 py-1.5 text-xs">
-              <option value="">All job types</option>
-              {uniqueTypes.map(t => <option key={t} value={t}>{t}</option>)}
-            </select>
-            <select aria-label="Status" value={filterStatus} onChange={e => setFilterStatus(e.target.value)}
-              className="gh-input px-3 py-1.5 text-xs">
-              <option value="">All statuses</option>
-              {uniqueStatuses.map(s => <option key={s} value={s}>{s}</option>)}
-            </select>
+            <MultiSelect options={uniqueTypes} value={filterType} onChange={setFilterType}
+              allLabel="All job types" className="text-xs" />
+            <MultiSelect options={uniqueStatuses} value={filterStatus} onChange={setFilterStatus}
+              allLabel="All statuses" className="text-xs" />
             <button onClick={loadLogs} className="gh-btn-secondary gh-btn-sm">
               {logsLoading ? "Loading…" : "Refresh"}
             </button>

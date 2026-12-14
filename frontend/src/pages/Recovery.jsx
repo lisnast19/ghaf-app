@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
 import apiClient from "../api/client";
 import { useAuth } from "../context/AuthContext";
-import { readFacility, saveFacility } from "../utils/facility";
-import useFacilityDefault from "../hooks/useFacilityDefault";
+import { saveFacility } from "../utils/facility";
+import MultiSelect, { toParam } from "../components/MultiSelect";
 
 const fmtMoney = (n) => (n == null ? "—" : Number(n).toLocaleString("en-GB", { maximumFractionDigits: 0 }));
 const fmtNum = (n) => (n == null ? "—" : Number(n).toLocaleString("en-GB"));
@@ -67,8 +67,8 @@ export default function Recovery() {
   const { user } = useAuth() || {};
   const isAdmin = user?.role === "admin" || !user?.facility_id;
   const [facilities, setFacilities] = useState([]);
-  const [facilityId, setFacilityId] = useState(() => (isAdmin ? readFacility("") : String(user?.facility_id || "")));
-  const isSuperAdmin = useFacilityDefault(facilities, facilityId, setFacilityId);
+  const [facilityIds, setFacilityIds] = useState([]);   // [] = all facilities the user may see (default)
+  const facilityId = toParam(facilityIds) || "";
   const [months, setMonths] = useState(12);
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -82,7 +82,7 @@ export default function Recovery() {
   }, [isAdmin]);
 
   useEffect(() => {
-    if (isAdmin && facilityId) saveFacility(facilityId);
+    if (isAdmin && facilityIds.length === 1) saveFacility(facilityIds[0]);
     setLoading(true); setError(null);
     const q = new URLSearchParams({ months: String(months) });
     if (facilityId) q.set("facility_id", facilityId);
@@ -107,10 +107,9 @@ export default function Recovery() {
         {isAdmin && (
           <label className="flex flex-col gap-1 text-xs text-slate-600">
             Facility
-            <select className="gh-input min-w-[240px]" value={facilityId} onChange={(e) => setFacilityId(e.target.value)}>
-              {isSuperAdmin && <option value="">All facilities</option>}
-              {facilities.map((f) => <option key={f.id} value={f.id}>{f.facility_name}</option>)}
-            </select>
+            <MultiSelect className="min-w-[240px]" allLabel="All facilities" value={facilityIds}
+                         options={facilities.map((f) => ({ value: String(f.id), label: f.facility_name }))}
+                         onChange={setFacilityIds} />
           </label>
         )}
         <label className="flex flex-col gap-1 text-xs text-slate-600">
@@ -142,7 +141,7 @@ export default function Recovery() {
         </div>
       )}
 
-      {data && !facilityId && data.facilities.length > 1 && (
+      {data && facilityIds.length !== 1 && data.facilities.length > 1 && (
         <Rows rows={data.facilities} label="By facility" keyOf={(r) => r.facility_id} nameOf={(r) => r.facility} />
       )}
       {data && <Rows rows={data.months} label="By month" keyOf={(r) => r.month} nameOf={(r) => fmtMonth(r.month)} />}

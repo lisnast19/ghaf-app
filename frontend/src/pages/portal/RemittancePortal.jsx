@@ -4,6 +4,7 @@
  * No login required — token is validated server-side.
  */
 import { useState, useEffect, useCallback } from "react";
+import MultiSelect, { toParam } from "../../components/MultiSelect";
 import axios from "axios";
 import { toast } from "../../utils/notify";
 
@@ -82,8 +83,8 @@ export default function RemittancePortal() {
 
   const [dateFrom,    setDateFrom]    = useState(firstDay);
   const [dateTo,      setDateTo]      = useState(today);
-  const [payerId,     setPayerId]     = useState("");
-  const [claimStatus, setClaimStatus] = useState("");
+  const [payerIds,    setPayerIds]    = useState([]);   // [] = all payers
+  const [statuses,    setStatuses]    = useState([]);   // [] = all statuses
   const [search,      setSearch]      = useState("");
   const [page,        setPage]        = useState(1);
 
@@ -119,8 +120,8 @@ export default function RemittancePortal() {
       params: {
         date_from: dateFrom || undefined,
         date_to:   dateTo   || undefined,
-        payer_id:  payerId  || undefined,
-        claim_status: claimStatus || undefined,
+        payer_id:  toParam(payerIds),
+        claim_status: toParam(statuses),
         search:    search   || undefined,
         page,
         page_size: 50,
@@ -129,7 +130,7 @@ export default function RemittancePortal() {
       .then(r => setResult(r.data))
       .catch(e => setError(e.response?.data?.detail || "Failed to load data."))
       .finally(() => setLoading(false));
-  }, [clientInfo, token, dateFrom, dateTo, payerId, claimStatus, search, page]);
+  }, [clientInfo, token, dateFrom, dateTo, payerIds, statuses, search, page]);
 
   useEffect(() => { fetchData(); }, [fetchData]);
 
@@ -141,8 +142,8 @@ export default function RemittancePortal() {
         params: {
           date_from: dateFrom || undefined,
           date_to:   dateTo   || undefined,
-          payer_id:  payerId  || undefined,
-          claim_status: claimStatus || undefined,
+          payer_id:  toParam(payerIds),
+          claim_status: toParam(statuses),
           search:    search || undefined,
         },
         responseType: "blob",
@@ -218,24 +219,15 @@ export default function RemittancePortal() {
 
             <div className="flex flex-col gap-1">
               <label className="text-xs text-slate-500">Payer</label>
-              <select value={payerId} onChange={e => { setPayerId(e.target.value); setPage(1); }}
-                className="rounded-lg border border-slate-200 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-cyan-500">
-                <option value="">All Payers</option>
-                {payers.map(p => (
-                  <option key={p.payer_id} value={p.payer_id}>{p.payer_name}</option>
-                ))}
-              </select>
+              <MultiSelect allLabel="All Payers"
+                options={payers.map(p => ({ value: p.payer_id, label: p.payer_name || p.payer_id }))}
+                value={payerIds} onChange={v => { setPayerIds(v); setPage(1); }} />
             </div>
 
             <div className="flex flex-col gap-1">
               <label className="text-xs text-slate-500">Status</label>
-              <select value={claimStatus} onChange={e => { setClaimStatus(e.target.value); setPage(1); }}
-                className="rounded-lg border border-slate-200 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-cyan-500">
-                <option value="">All Statuses</option>
-                <option value="Paid">Paid</option>
-                <option value="Partially Paid">Partially Paid</option>
-                <option value="Rejected">Rejected</option>
-              </select>
+              <MultiSelect allLabel="All Statuses" options={["Paid", "Partially Paid", "Rejected"]}
+                value={statuses} onChange={v => { setStatuses(v); setPage(1); }} />
             </div>
 
             <div className="flex flex-col gap-1">

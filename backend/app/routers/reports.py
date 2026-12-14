@@ -42,6 +42,11 @@ from ..models import (
 )
 from ..security import check_facility, allowed_facility_ids, get_current_user
 
+
+def _csv(v):
+    """Parse a comma-separated filter param ("a,b") into a list; single value still works."""
+    return [x.strip() for x in str(v).split(",") if x.strip()]
+
 router = APIRouter(prefix="/api/reports", tags=["reports"])
 
 # ---------------------------------------------------------------------------
@@ -440,9 +445,9 @@ def _apply_filters(q, facility_id, payer_id, encounter_type,
     elif facility_id:
         q = q.filter(Claim.facility_id == facility_id)
     if payer_id:
-        q = q.filter(Claim.payer_id == payer_id)
+        q = q.filter(Claim.payer_id.in_(_csv(payer_id)))
     if encounter_type:
-        q = q.filter(Claim.encounter_type == encounter_type)
+        q = q.filter(Claim.encounter_type.in_(_csv(encounter_type)))
 
     if date_field == "remittance_date" and rem_model is not None:
         if date_from or date_to:   # DHPO transaction (posted) date of the RA file
@@ -992,9 +997,9 @@ def _build_claim_activity(db, facility_id, payer_id, encounter_type,
     elif facility_id:
         q = q.filter(Claim.facility_id == facility_id)
     if payer_id:
-        q = q.filter(Claim.payer_id == payer_id)
+        q = q.filter(Claim.payer_id.in_(_csv(payer_id)))
     if encounter_type:
-        q = q.filter(Claim.encounter_type == encounter_type)
+        q = q.filter(Claim.encounter_type.in_(_csv(encounter_type)))
     # Date filter uses Claim.encounter_start to stay consistent with Claim Summary.
     # (Previously used ClaimActivity.activity_start which caused boundary-month
     #  discrepancies when a claim's encounter date differed from its activity dates.)
@@ -1544,9 +1549,9 @@ def _build_remittance_activity(db, facility_id, payer_id, encounter_type,
     elif facility_id:
         q = q.filter(Remittance.facility_id == facility_id)
     if payer_id:
-        q = q.filter(Remittance.payer_id == payer_id)
+        q = q.filter(Remittance.payer_id.in_(_csv(payer_id)))
     if encounter_type:
-        q = q.filter(Claim.encounter_type == encounter_type)
+        q = q.filter(Claim.encounter_type.in_(_csv(encounter_type)))
 
     # Remittance Activity: filter by RA file date (TransactionDate) by default — matches client software
     # treatment_date mode: filter on encounter_start instead
@@ -1696,9 +1701,9 @@ def _build_denial_query(db, facility_id, payer_id, encounter_type,
     elif facility_id:
         q = q.filter(Claim.facility_id == facility_id)
     if payer_id:
-        q = q.filter(Claim.payer_id == payer_id)
+        q = q.filter(Claim.payer_id.in_(_csv(payer_id)))
     if encounter_type:
-        q = q.filter(Claim.encounter_type == encounter_type)
+        q = q.filter(Claim.encounter_type.in_(_csv(encounter_type)))
 
     # Denial query defaults to remittance date; respects date_field
     if date_field == "treatment_date":
@@ -2740,9 +2745,9 @@ def _build_claim_activity_v2(db, facility_id, payer_id, encounter_type,
     elif facility_id:
         q = q.filter(Claim.facility_id == facility_id)
     if payer_id:
-        q = q.filter(Claim.payer_id == payer_id)
+        q = q.filter(Claim.payer_id.in_(_csv(payer_id)))
     if encounter_type:
-        q = q.filter(Claim.encounter_type == encounter_type)
+        q = q.filter(Claim.encounter_type.in_(_csv(encounter_type)))
     # Date filter on encounter_start for boundary consistency (NOT activity_start)
     if date_from:
         q = q.filter(cast(Claim.encounter_start, Date) >= date_from)
@@ -3686,9 +3691,9 @@ def _build_remittance_activity_v2(db, facility_id, payer_id, encounter_type,
     elif facility_id:
         q = q.filter(Remittance.facility_id == facility_id)
     if payer_id:
-        q = q.filter(Remittance.payer_id == payer_id)
+        q = q.filter(Remittance.payer_id.in_(_csv(payer_id)))
     if encounter_type:
-        q = q.filter(Claim.encounter_type == encounter_type)
+        q = q.filter(Claim.encounter_type.in_(_csv(encounter_type)))
 
     if date_field == "treatment_date":
         if date_from:

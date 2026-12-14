@@ -14,6 +14,7 @@ All endpoints scope queries to the token's facility_ids.
 from __future__ import annotations
 
 import json
+import time
 import io
 from datetime import datetime, date, timedelta
 from decimal import Decimal
@@ -131,9 +132,20 @@ def verify_token(pt: PortalToken = Depends(_get_portal_token),
 # Core query builder (shared by JSON + Excel endpoints)
 # ---------------------------------------------------------------------------
 
+def _csv(v) -> Optional[List[str]]:
+    """Comma-separated filter ("A,B" or a single value) -> list; empty -> None (= all)."""
+    if v is None:
+        return None
+    if isinstance(v, (list, tuple)):
+        out = [str(x).strip() for x in v if str(x).strip()]
+    else:
+        out = [x.strip() for x in str(v).split(",") if x.strip()]
+    return out or None
+
+
 def _remittance_query(db: Session, fac_ids: List[int],
                       date_from: Optional[date], date_to: Optional[date],
-                      payer_id: Optional[str], claim_status: Optional[str],
+                      payer_id, claim_status,
                       search: Optional[str]):
     """Build the remittance activity query scoped to given facility IDs."""
     ra_xml = aliased(RawXmlStore)
@@ -155,10 +167,11 @@ def _remittance_query(db: Session, fac_ids: List[int],
         q = q.filter(ra_xml.submission_date >= date_from)   # filter by RA file date (TransactionDate) — matches client software
     if date_to:
         q = q.filter(ra_xml.submission_date <= date_to)     # filter by RA file date (TransactionDate) — matches client software
-    if payer_id:
-        q = q.filter(Remittance.payer_id == payer_id)
-    if claim_status:
-        q = q.filter(Remittance.claim_status_ra == claim_status)
+    payers, statuses = _csv(payer_id), _csv(claim_status)
+    if payers:
+        q = q.filter(Remittance.payer_id.in_(payers))
+    if statuses:
+        q = q.filter(Remittance.claim_status_ra.in_(statuses))
     if search:
         like = f"%{search}%"
         q = q.filter(
@@ -178,8 +191,8 @@ def _remittance_query(db: Session, fac_ids: List[int],
 def remittance_activity(
     date_from:    Optional[str] = Query(None, description="YYYY-MM-DD"),
     date_to:      Optional[str] = Query(None, description="YYYY-MM-DD"),
-    payer_id:     Optional[str] = Query(None),
-    claim_status: Optional[str] = Query(None, description="Paid/Partially Paid/Rejected"),
+    payer_id:     Optional[str] = Query(None, description="one payer id or a comma list"),
+    claim_status: Optional[str] = Query(None, description="Paid/Partially Paid/Rejected, or a comma list"),
     search:       Optional[str] = Query(None, description="Claim ID / Member ID / RA File"),
     date_basis:   str           = Query("ra", description="ra (RA file date) or encounter, for the KPIs"),
     page:         int           = Query(1, ge=1),
@@ -202,7 +215,7 @@ def remittance_activity(
     # all RA payments capped at net, denied = Final Rejection + Resub Rejected (money still in the 21-day window
     # or awaiting a resubmission RA is not denied yet). The claim set is the claims with an RA in the filter window
     # (RA file date, like the table) or, with date_basis=encounter, remitted claims treated in the window.
-    kpi_params = {"fids": fac_ids, "d0": df, "d1": dt, "payer": payer_id, "st": claim_status}
+    kpi_params = {"fids": fac_ids, "d0": df, "d1": dt, "payer": _csv(payer_id), "st": _csv(claim_status)}
     enc = date_basis == "encounter"
     from ..services import claim_cycle as _cc
     _cc.ensure(db)
@@ -211,7 +224,7 @@ def remittance_activity(
           SELECT o.facility_id, o.claim_id, o.net, least(greatest(o.paid, 0), o.net) paid, o.denied, o.in_progress
           FROM claim_outcome(current_date) o JOIN claims cl ON cl.id = o.lid
           WHERE o.facility_id = ANY(:fids) AND o.remitted
-            AND (CAST(:payer AS text) IS NULL OR cl.payer_id = :payer)
+            AND (CAST(:payer AS text[]) IS NULL OR cl.payer_id = ANY(CAST(:payer AS text[])))
             {"AND (CAST(:d0 AS date) IS NULL OR o.enc0 >= :d0) AND (CAST(:d1 AS date) IS NULL OR o.enc0 < CAST(:d1 AS date) + 1)" if enc else ""}),
         ra AS (
           SELECT r.facility_id, r.claim_id, coalesce(r.patient_share_total, 0) ps, coalesce(r.discount_amount, 0) disc,
@@ -221,7 +234,7 @@ def remittance_activity(
         p AS (
           SELECT facility_id, claim_id, sum(ps) ps, sum(disc) disc,
                  bool_or({"TRUE" if enc else "(CAST(:d0 AS date) IS NULL OR ra_date::date >= :d0) AND (CAST(:d1 AS date) IS NULL OR ra_date::date <= :d1)"}
-                         AND (CAST(:st AS text) IS NULL OR st = :st)) hit
+                         AND (CAST(:st AS text[]) IS NULL OR st = ANY(CAST(:st AS text[])))) hit
           FROM ra GROUP BY 1, 2)
         SELECT count(*) claim_count, coalesce(sum(o.paid), 0) total_paid, coalesce(sum(o.denied), 0) total_denied,
                coalesce(sum(o.in_progress), 0) total_in_progress, coalesce(sum(o.net), 0) total_remitted,
@@ -397,7 +410,7 @@ def remittance_payers(
 # GET /portal/dashboard — facility-facing summary dashboard (no patient data)
 # ---------------------------------------------------------------------------
 @router.get("/dashboard")
-def portal_dashboard(months: int = Query(12, ge=3, le=24), facility_id: Optional[int] = None,
+def portal_dashboard(months: int = Query(12, ge=3, le=24), facility_id: Optional[str] = None,
                      pt: PortalToken = Depends(_get_portal_token), db: Session = Depends(get_db)):
     """Totals by encounter month, denial reasons and payers for the token's facility. Summaries only:
     no claim IDs, patient, member or Emirates IDs leave the server."""
@@ -407,22 +420,27 @@ def portal_dashboard(months: int = Query(12, ge=3, le=24), facility_id: Optional
     from app.services import claim_cycle
     claim_cycle.ensure(db)   # install the shared function before this session first uses it
     fids = _facility_ids(pt)
-    fid = facility_id if facility_id in fids else fids[0]
-    fac = db.get(Facility, fid)
+    from app.routers.dashboard import parse_ids
+    sel = [i for i in parse_ids(facility_id) if i in fids] or list(fids)   # none given / none valid = all of the token's
+    fid = sel[0]
+    fac = db.get(Facility, fid) if len(sel) == 1 else None
     d1 = date.today()
     y, m = divmod(d1.year * 12 + d1.month - 1 - (months - 1), 12)   # exactly `months` calendar months
     d0 = date(y, m + 1, 1)
-    rows = db.execute(_text(_SQL), {"f": fid, "d0": d0, "d1": d1 + timedelta(days=1)}).mappings().all()
-    ms = [{"month": r["m"], **{k: int(r[k] or 0) for k in COUNTS}, **{k: round(float(r[k] or 0), 2) for k in AMOUNTS}}
-          for r in rows]
-    total = {k: sum(m[k] for m in ms) for k in COUNTS + AMOUNTS}
+    # Same query and shaping as the app Dashboard: reuse its cache entry for these facilities/dates when fresh
+    # (keyed on the sorted id tuple, as dashboard._resolve_ids builds it), else build and store it there.
+    from app.routers import dashboard as _dash
+    dkey = (tuple(sorted(sel)), d0, d1)
+    hit = _dash._cache.get(dkey)
+    built = hit[1] if hit and time.time() - hit[0] < _dash.TTL else _dash._build(db, dkey[0], d0, d1)
+    ms, total = built["months"], built["total"]
     # Denied amount by denial code and payer - the shared calculation (Dashboard, Denial trends): claims treated in
     # the period (original treatment date), denied after resubmissions (Final Rejection + Resub Rejected), spread
     # over each claim's denied lines by their latest denial code. RAs are never de-duplicated.
     from app.routers.denial_trends import _aggregate
     from types import SimpleNamespace as _NS
     agg = [_NS(code=r["code"], payer=r["payer"], amt=r["amount"], n=r["lines"])
-           for r in _aggregate(db, fid, None, d0, d1 + timedelta(days=1))]
+           for f_ in sel for r in _aggregate(db, f_, None, d0, d1 + timedelta(days=1))]
     tot = float(total.get("denied") or 0) or 1
     by_code, by_payer = {}, {}
     for r in agg:
@@ -436,9 +454,9 @@ def portal_dashboard(months: int = Query(12, ge=3, le=24), facility_id: Optional
             head.append(("Other", [rest, sum(v[1] for _, v in items[7:])]))
         return head
     return {
-        "facility": fac.facility_name if fac else "", "facilities": [
+        "facility": fac.facility_name if fac else (pt.client_name or "All facilities"), "facilities": [
             {"id": f.id, "name": f.facility_name} for f in db.query(Facility).filter(Facility.id.in_(fids))],
-        "facility_id": fid, "date_from": d0.isoformat(), "date_to": d1.isoformat(), "total": total, "months": ms,
+        "facility_id": fid if len(sel) == 1 else None, "facility_ids": sel, "date_from": d0.isoformat(), "date_to": d1.isoformat(), "total": total, "months": ms,
         "denial_reasons": [{"code": k, "description": ("All other reasons" if k == "Other" else _dd_desc(k)), "lines": v[1], "amount": round(v[0], 2),
                             "share_pct": round(100 * v[0] / tot)} for k, v in top(by_code)],
         "payers": [{"payer": _pn(k) or k, "lines": v[1], "amount": round(v[0], 2), "share_pct": round(100 * v[0] / tot)}

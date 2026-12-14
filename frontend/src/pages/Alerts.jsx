@@ -2,6 +2,7 @@ import { Fragment, useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import apiClient from "../api/client";
 import DenialDrill from "./DenialDrill";
+import MultiSelect from "../components/MultiSelect";
 import { presets, readRange, saveRange } from "../utils/period";
 
 const TYPES = {
@@ -538,7 +539,7 @@ export default function Alerts() {
   const [err, setErr] = useState(null);
   const [loading, setLoading] = useState(false);
   const [type, setType] = useState("");
-  const [fac, setFac] = useState("");
+  const [fac, setFac] = useState([]);   // [] = all facilities
   const [week, setWeek] = useState(false);
   const [drill, setDrill] = useState(null);
   const [clin, setClin] = useState(null);
@@ -555,7 +556,7 @@ export default function Alerts() {
 
   const all = data?.items || [];
   const dueSoon = a => { const x = daysLeft(a.split?.new_due); return x != null && x >= 0 && x <= 7; };
-  const items = all.filter(a => (!type || a.type === type) && (!fac || a.facility_name === fac) && (!week || dueSoon(a)));
+  const items = all.filter(a => (!type || a.type === type) && (!fac.length || fac.includes(a.facility_name)) && (!week || dueSoon(a)));
   const counts = all.reduce((m, a) => ({ ...m, [a.type]: (m[a.type] || 0) + 1 }), {});
 
   const summary = useMemo(() => {
@@ -612,7 +613,7 @@ export default function Alerts() {
               tone={summary.wkLines ? "border-l-4 border-l-pending" : ""} />
           </div>
 
-          <DenialRateCards onPick={(name) => setFac(name)} onOpen={(a) => setClin(a)} />
+          <DenialRateCards onPick={(name) => setFac(name ? [name] : [])} onOpen={(a) => setClin(a)} />
 
           <details className="gh-card p-4 text-sm text-slate-700">
             <summary className="cursor-pointer font-medium text-ink">How denials are handled (DHA SN 03/2019)</summary>
@@ -631,10 +632,7 @@ export default function Alerts() {
           </details>
 
           <div className="flex flex-wrap items-center gap-2">
-            <select className="gh-input py-1.5 text-sm" value={fac} onChange={e => setFac(e.target.value)}>
-              <option value="">All facilities</option>
-              {facilities.map(f => <option key={f}>{f}</option>)}
-            </select>
+            <MultiSelect className="min-w-[220px]" allLabel="All facilities" value={fac} onChange={setFac} options={facilities} />
             <button onClick={() => setType("")} className={`gh-chip ${type === "" ? "gh-chip-brand" : "gh-chip-neutral"}`}>
               All ({data.count})
             </button>

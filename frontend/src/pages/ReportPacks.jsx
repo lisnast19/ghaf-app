@@ -12,6 +12,7 @@ import apiClient from "../api/client";
 import { readFacility, saveFacility } from "../utils/facility";
 import useFacilityDefault from "../hooks/useFacilityDefault";
 import { useAuth } from "../context/AuthContext";
+import MultiSelect from "../components/MultiSelect";
 
 const SECTIONS = [
   { key: "performance", title: "1. Performance reports (PDF)", note: "Client-ready reports for a period." },
@@ -165,8 +166,8 @@ export default function ReportPacks() {
   const setFacilityId = (id) => { setFacilityIdState(id); saveFacility(id); };
   const isSuperAdmin = useFacilityDefault(facilities, facilityId, setFacilityId);
   const [jobs, setJobs] = useState([]);
-  const [filterFac, setFilterFac] = useState("");
-  const [filterKind, setFilterKind] = useState("");
+  const [filterFac, setFilterFac] = useState([]);
+  const [filterKind, setFilterKind] = useState([]);
   const [openLog, setOpenLog] = useState(null);
 
   const loadJobs = () =>
@@ -188,7 +189,7 @@ export default function ReportPacks() {
   const { user } = useAuth();
   const canRun = user?.role !== "viewer";   // Viewers download finished packs; they can't start new ones
   const facName = useMemo(() => Object.fromEntries(facilities.map((f) => [f.id, f.facility_name])), [facilities]);
-  const shown = jobs.filter((j) => (!filterFac || String(j.facility_id) === filterFac) && (!filterKind || j.kind === filterKind));
+  const shown = jobs.filter((j) => (!filterFac.length || filterFac.includes(String(j.facility_id))) && (!filterKind.length || filterKind.includes(j.kind)));
 
   return (
     <div className="space-y-6">
@@ -230,14 +231,10 @@ export default function ReportPacks() {
             <p className="text-xs text-slate-500">Newest first. Files are kept in ~/ghaf_reports on the server.</p>
           </div>
           <div className="flex flex-wrap gap-2">
-            <select className="gh-input" value={filterFac} onChange={(e) => setFilterFac(e.target.value)}>
-              <option value="">All facilities</option>
-              {facilities.map((f) => <option key={f.id} value={f.id}>{f.facility_name}</option>)}
-            </select>
-            <select className="gh-input" value={filterKind} onChange={(e) => setFilterKind(e.target.value)}>
-              <option value="">All types</option>
-              {Object.entries(catalog).map(([k, v]) => <option key={k} value={k}>{v.label}</option>)}
-            </select>
+            <MultiSelect allLabel="All facilities" value={filterFac} onChange={setFilterFac}
+              options={facilities.map((f) => ({ value: String(f.id), label: f.facility_name }))} />
+            <MultiSelect allLabel="All types" value={filterKind} onChange={setFilterKind}
+              options={Object.entries(catalog).map(([k, v]) => ({ value: k, label: v.label }))} />
             <button className="gh-btn-secondary" onClick={loadJobs}>Refresh</button>
           </div>
         </div>

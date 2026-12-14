@@ -9,6 +9,7 @@
  */
 import { useEffect, useMemo, useState } from "react";
 import apiClient from "../api/client";
+import MultiSelect, { toParam } from "../components/MultiSelect";
 
 const MATCH_STYLE = {
   Matched: "gh-chip gh-chip-paid",
@@ -136,7 +137,7 @@ function ImportDetail({ id, onClose, onUseBatch }) {
 }
 
 export default function BulkResub({ facilityId, facilities }) {
-  const [fac, setFac] = useState(facilityId ? String(facilityId) : "");
+  const [fac, setFac] = useState([]);  // [] = all facilities (default)
   const [search, setSearch] = useState("");
   const [batchId, setBatchId] = useState(null);
   const [claims, setClaims] = useState([]);
@@ -154,13 +155,13 @@ export default function BulkResub({ facilityId, facilities }) {
 
   const loadClaims = () => {
     setLoading(true);
-    apiClient.get("/resub/bulk/candidates", { params: { facility_id: fac || undefined, search: search || undefined, batch_id: batchId || undefined } })
+    apiClient.get("/resub/bulk/candidates", { params: { facility_id: toParam(fac), search: search || undefined, batch_id: batchId || undefined } })
       .then((r) => { setClaims(r.data.claims); setMeta(r.data); setSelected(new Set()); })
       .catch((e) => setMsg(e.response?.data?.detail || "Could not load claims."))
       .finally(() => setLoading(false));
   };
   const loadImports = () => apiClient.get("/resub/bulk/imports").then((r) => setImports(r.data)).catch(() => {});
-  useEffect(() => { loadClaims(); }, [fac, batchId]);
+  useEffect(() => { loadClaims(); }, [fac.join(","), batchId]);
   useEffect(() => { loadImports(); }, []);
 
   const toggle = (k) => setSelected((s) => {
@@ -243,10 +244,8 @@ export default function BulkResub({ facilityId, facilities }) {
       {/* Candidates */}
       <div className="gh-card space-y-3 p-4">
         <div className="flex flex-wrap items-center gap-2">
-          <select className="gh-input" value={fac} onChange={(e) => setFac(e.target.value)}>
-            <option value="">All facilities</option>
-            {facilities.map((f) => <option key={f.id} value={f.id}>{f.facility_name}</option>)}
-          </select>
+          <MultiSelect allLabel="All facilities" value={fac} onChange={setFac}
+            options={facilities.map((f) => ({ value: String(f.id), label: f.facility_name }))} />
           <input className="gh-input" placeholder="Claim ID, payer claim ID or RA file" value={search}
             onChange={(e) => setSearch(e.target.value)} onKeyDown={(e) => e.key === "Enter" && loadClaims()} />
           <button className="gh-btn-secondary" onClick={loadClaims}>Search</button>

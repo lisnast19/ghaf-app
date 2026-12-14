@@ -67,13 +67,18 @@ class BulkIn(BaseModel):
 
 
 @router.get("/candidates")
-def get_candidates(facility_id: Optional[int] = None, search: Optional[str] = None, batch_id: Optional[int] = None,
+def get_candidates(facility_id: Optional[str] = None, search: Optional[str] = None, batch_id: Optional[int] = None,
                    db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     allowed = _allowed(db, user)
-    if facility_id is not None:
-        if facility_id not in allowed:
+    if facility_id is not None and str(facility_id).strip():
+        # single id or comma list ("1,2,3"); empty = all allowed facilities
+        try:
+            wanted = [int(x) for x in str(facility_id).split(",") if x.strip()]
+        except ValueError:
+            raise HTTPException(422, "facility_id must be an integer or a comma-separated list")
+        if any(f not in allowed for f in wanted):
             raise HTTPException(403, "Not allowed for this facility")
-        allowed = [facility_id]
+        allowed = wanted
     only = None
     if batch_id is not None:
         _own_batch(db, user, batch_id)

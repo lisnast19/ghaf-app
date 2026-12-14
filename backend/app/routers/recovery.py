@@ -36,7 +36,7 @@ WITH x AS (
          greatest(o.paid - coalesce(k.fpaid, 0), 0) later, o.in_progress, o.denied
   FROM claim_outcome(current_date) o
   JOIN claim_cycle k ON k.facility_id = o.facility_id AND k.claim_id = o.claim_id
-  WHERE o.remitted AND o.enc0 >= :d0 AND (CAST(:f AS int) IS NULL OR o.facility_id = :f)
+  WHERE o.remitted AND o.enc0 >= :d0 AND (CAST(:f AS int[]) IS NULL OR o.facility_id = ANY(CAST(:f AS int[])))
     AND (CAST(:allowed AS int[]) IS NULL OR o.facility_id = ANY(CAST(:allowed AS int[])))
     AND o.facility_id NOT IN (SELECT id FROM facilities WHERE facility_code = 'GHAF-001')),
 y AS (SELECT x.*, least(later, fd) rec FROM x WHERE fd > 0.005)
@@ -60,17 +60,18 @@ def _sum(rows):
 
 
 @router.get("")
-def recovery(facility_id: Optional[int] = None, months: int = 12,
+def recovery(facility_id: Optional[str] = None, months: int = 12,
              db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    # facility_id: one id or a comma list ("1,2,3"); empty = all the user may see
     allowed = allowed_facility_ids(db, user)
-    if facility_id is not None or (allowed is not None and len(allowed) == 1):
-        facility_id = resolve_facility(db, user, facility_id)
+    ids = [int(p) for p in str(facility_id or "").split(",") if p.strip().lstrip("-").isdigit()]
+    facility_id = sorted({resolve_facility(db, user, i) for i in ids}) or None
     months = max(1, min(int(months), 36))
     t = date.today()
     y, mo = divmod(t.year * 12 + t.month - 1 - (months - 1), 12)
     d0 = date(y, mo + 1, 1)
     al = None if allowed is None else sorted(allowed)
-    key = (facility_id, d0, tuple(al) if al else None)
+    key = (tuple(facility_id) if facility_id else None, d0, tuple(al) if al else None)
     hit = _cache.get(key)
     if hit and time.time() - hit[0] < TTL:
         return hit[1]

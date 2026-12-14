@@ -26,6 +26,11 @@ from ..schemas import DashboardSummary, MetabaseEmbedResponse
 from ..security import resolve_facility, check_facility, allowed_facility_ids, is_clinic_user, get_current_user
 from ..services.metabase import build_embed_url, list_dashboard_keys
 
+
+def _csv(v):
+    """Parse a comma-separated filter param ("a,b") into a list; single value still works."""
+    return [x.strip() for x in str(v).split(",") if x.strip()]
+
 router = APIRouter(prefix="/api/analytics", tags=["analytics"])
 
 
@@ -85,13 +90,13 @@ def _apply_claim_filters(query, f: AnalyticsFilters):
     elif f.facility_id:
         query = query.filter(Claim.facility_id == f.facility_id)
     if f.receiver_id:
-        query = query.filter(Claim.receiver_id == f.receiver_id)
+        query = query.filter(Claim.receiver_id.in_(_csv(f.receiver_id)))
     if f.payer_id:
-        query = query.filter(Claim.payer_id == f.payer_id)
+        query = query.filter(Claim.payer_id.in_(_csv(f.payer_id)))
     if f.encounter_type:
-        query = query.filter(Claim.encounter_type == f.encounter_type)
+        query = query.filter(Claim.encounter_type.in_(_csv(f.encounter_type)))
     if f.department:
-        query = query.filter(Claim.department == f.department)
+        query = query.filter(Claim.department.in_(_csv(f.department)))
     # by encounter date, like the Dashboard's claim cycle; date_to includes the whole day
     if f.date_from:
         query = query.filter(Claim.encounter_start >= f.date_from)
@@ -113,13 +118,13 @@ def _remits_with_claims(db: Session, f: AnalyticsFilters):
     elif f.facility_id:
         query = query.filter(Remittance.facility_id == f.facility_id)
     if f.receiver_id:
-        query = query.filter(Claim.receiver_id == f.receiver_id)
+        query = query.filter(Claim.receiver_id.in_(_csv(f.receiver_id)))
     if f.payer_id:
-        query = query.filter(Claim.payer_id == f.payer_id)  # claim-side payer, same as the claim queries
+        query = query.filter(Claim.payer_id.in_(_csv(f.payer_id)))  # claim-side payer, same as the claim queries
     if f.encounter_type:
-        query = query.filter(Claim.encounter_type == f.encounter_type)
+        query = query.filter(Claim.encounter_type.in_(_csv(f.encounter_type)))
     if f.department:
-        query = query.filter(Claim.department == f.department)
+        query = query.filter(Claim.department.in_(_csv(f.department)))
     # by encounter date, like the Dashboard's claim cycle; date_to includes the whole day
     if f.date_from:
         query = query.filter(Claim.encounter_start >= f.date_from)
@@ -255,10 +260,11 @@ def analytics_filter_options(
     db: Session = Depends(get_db),
     _: User = Depends(get_current_user),
 ):
+    allowed = allowed_facility_ids(db, _)
     facilities = [
         {"id": fac.id, "code": fac.facility_code, "name": fac.facility_name}
         for fac in db.query(Facility).filter(Facility.is_active.is_(True)).order_by(Facility.facility_name).all()
-        if allowed_facility_ids(db, _) is None or fac.id in allowed_facility_ids(db, _)
+        if allowed is None or fac.id in allowed
     ]
     # receiver/payer/encounter type/department lists scan every claim (~11 s) and only change with the nightly
     # fetch, so they are cached for an hour; facilities stay live
@@ -452,13 +458,26 @@ def _label(rows):
     from ..services.payer_names import payer_name
     from ..services.resub_worklist import norm_licence
     docs = _clinician_directory()
+    # ~1.25M rows but only a few thousand distinct ids: memoise the lookups per call (same results, ~4x faster)
+    pn_memo: dict = {}
+    doc_memo: dict = {}
+
+    def pname(code, fallback):
+        k = (code, fallback)
+        v = pn_memo.get(k, pn_memo)
+        if v is pn_memo:
+            v = pn_memo[k] = payer_name(code, fallback) or code or None
+        return v
+
     out = []
     for r in rows:
         d = dict(r)
-        d["payer_name"] = payer_name(d.get("payer_id"), d.get("payer_name")) or d.get("payer_id") or None
-        d["receiver_name"] = payer_name(d.get("receiver_id"), d.get("receiver_name")) or d.get("receiver_id") or None
-        doc = docs.get(norm_licence(d.get("clinician_id") or ""), ("", ""))
+        d["payer_name"] = pname(d.get("payer_id"), d.get("payer_name"))
+        d["receiver_name"] = pname(d.get("receiver_id"), d.get("receiver_name"))
         cid = d.get("clinician_id")
+        doc = doc_memo.get(cid)
+        if doc is None:
+            doc = doc_memo[cid] = docs.get(norm_licence(cid or ""), ("", ""))
         nm = d.get("clinician_name") or doc[0]
         d["clinician_name"] = (f"{nm} ({cid})" if nm and cid else nm or cid) or None
         d["department"] = d.get("department") or doc[1] or None

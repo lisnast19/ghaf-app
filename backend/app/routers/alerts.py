@@ -138,6 +138,7 @@ def _denial10(db: Session, ids, d0: date, d1: date):
     from ..services import claim_cycle
     from ..services.payer_names import payer_name as _pn3
     claim_cycle.ensure(db)
+    _big_sorts(db)
     d1x = d1 + timedelta(days=1)
     fr = db.execute(text("""
         WITH x AS (
@@ -212,7 +213,14 @@ def _denial10(db: Session, ids, d0: date, d1: date):
         yield fid, ("high" if rate > 15 else "medium"), title, detail, extra, b
 
 
+def _big_sorts(db: Session):
+    """Speed only: the DISTINCT ON / array_agg sorts here spill ~80 MB to disk at the server default work_mem
+    (4MB). SET LOCAL ends with this transaction, so other requests keep the default. Results are unchanged."""
+    db.execute(text("SET LOCAL work_mem = '256MB'"))
+
+
 def _compute(db: Session, today: date) -> dict:  # today can be set in the past to back-test
+    _big_sorts(db)
     facs = {r.id: r.facility_name for r in db.execute(text(
         "SELECT id, facility_name FROM facilities WHERE is_active AND facility_code <> 'GHAF-001'"))
         if r.id not in _stopped_facilities()}   # service stopped: data kept, no alerts
@@ -434,6 +442,7 @@ def _compute(db: Session, today: date) -> dict:  # today can be set in the past 
     # Line counts are kept only as evidence thresholds.
     from ..services import claim_cycle as _cc_mod
     _cc_mod.ensure(db)
+    _big_sorts(db)   # ensure() may commit, which ends SET LOCAL
     _CL_D0, _CL_D1 = _month_start(today, 11), today + timedelta(days=1)
     db.execute(text("DROP TABLE IF EXISTS _cl_l"))
     db.execute(text(_CL_L_SQL), {"d0": _CL_D0, "d1": _CL_D1, "ids": ids})

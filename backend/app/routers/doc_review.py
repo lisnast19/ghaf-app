@@ -22,7 +22,7 @@ from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import Response
 from pydantic import BaseModel
-from sqlalchemy import text
+from sqlalchemy import or_, text
 from sqlalchemy.orm import Session
 
 from ..database import get_db
@@ -89,22 +89,32 @@ def get_dashboard(facility_id: int, month: str, db: Session = Depends(get_db), u
     return dr.dashboard(db, facility_id, _month(month))
 
 
+def _csv(v: Optional[str]) -> List[str]:
+    """'a,b' -> ['a', 'b']; None/'' -> [] (= all). A single value still works."""
+    return [x.strip() for x in (v or "").split(",") if x.strip()]
+
+
 @router.get("/findings")
 def list_findings(facility_id: int, month: str, tier: Optional[str] = None, category: Optional[str] = None,
                   clinician: Optional[str] = None, review: Optional[str] = None, page: int = 1,
                   db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     _check_facility(db, user, facility_id)
     q = db.query(dr.DocFinding).filter_by(facility_id=facility_id, month=_month(month))
-    if tier:
-        q = q.filter(dr.DocFinding.tier == tier)
-    if category:
-        q = q.filter(dr.DocFinding.category == category)
-    if clinician:
-        q = q.filter(dr.DocFinding.clinician_id == clinician)
-    if review == "pending":
-        q = q.filter(dr.DocFinding.review_status.is_(None))
-    elif review:
-        q = q.filter(dr.DocFinding.review_status == review)
+    tiers, cats, clins, reviews = _csv(tier), _csv(category), _csv(clinician), _csv(review)
+    if tiers:
+        q = q.filter(dr.DocFinding.tier.in_(tiers))
+    if cats:
+        q = q.filter(dr.DocFinding.category.in_(cats))
+    if clins:
+        q = q.filter(dr.DocFinding.clinician_id.in_(clins))
+    if reviews:
+        named = [r for r in reviews if r != "pending"]
+        conds = []
+        if "pending" in reviews:
+            conds.append(dr.DocFinding.review_status.is_(None))
+        if named:
+            conds.append(dr.DocFinding.review_status.in_(named))
+        q = q.filter(or_(*conds))
     total = q.count()
     rows = (q.order_by(dr.DocFinding.tier, dr.DocFinding.amount_at_risk.desc().nullslast(), dr.DocFinding.encounter_date)
             .offset((max(page, 1) - 1) * PAGE).limit(PAGE).all())

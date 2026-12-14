@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import MultiSelect from "../components/MultiSelect";
 import apiClient from "../api/client";
 import { useAuth } from "../context/AuthContext";
 
@@ -20,7 +21,7 @@ export default function ScrubRules() {
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
   const [q, setQ] = useState("");
-  const [engine, setEngine] = useState("");
+  const [engine, setEngine] = useState([]);   // [] = all engines
   const [ref, setRef] = useState("");
 
   useEffect(() => {
@@ -32,7 +33,7 @@ export default function ScrubRules() {
     if (!data) return [];
     const s = q.trim().toLowerCase();
     return data.rules.filter((r) =>
-      (!engine || r.engine === engine) && (!ref || r.refs.includes(ref)) &&
+      (!engine.length || engine.includes(r.engine)) && (!ref || r.refs.includes(ref)) &&
       (!s || [r.code, r.area, r.check, r.denial_code].join(" ").toLowerCase().includes(s)));
   }, [data, q, engine, ref]);
 
@@ -82,10 +83,7 @@ export default function ScrubRules() {
             <input id="rule-search" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search code, area, denial code…"
               className="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm" />
           </div>
-          <select id="rule-engine" value={engine} onChange={(e) => setEngine(e.target.value)} className="rounded-md border border-slate-300 px-3 py-2 text-sm">
-            <option value="">All engines</option>
-            {engines.map((e) => <option key={e} value={e}>{e}</option>)}
-          </select>
+          <MultiSelect options={engines} value={engine} onChange={setEngine} allLabel="All engines" />
           {ref && <button type="button" onClick={() => setRef("")} className="gh-btn-secondary gh-btn-sm">Clear: {refs[ref].title.slice(0, 32)}… ✕</button>}
         </div>
         <div className="mt-4 overflow-x-auto">

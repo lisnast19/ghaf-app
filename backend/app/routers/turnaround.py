@@ -50,7 +50,7 @@ WITH c AS (
          min(encounter_start) encounter_start,
          bool_or(coalesce((encounter_type IN ('2', '4', '6') OR (encounter_type ILIKE '%emergency%' AND encounter_type NOT ILIKE '%no emergency%')), false)) emergency
   FROM claims
-  WHERE submission_date >= :d0 AND (CAST(:f AS int) IS NULL OR facility_id = :f)
+  WHERE submission_date >= :d0 AND (CAST(:f AS int[]) IS NULL OR facility_id = ANY(CAST(:f AS int[])))
     AND facility_id NOT IN (SELECT id FROM facilities WHERE facility_code = 'GHAF-001')
   GROUP BY 1, 2),
 r AS (
@@ -90,15 +90,20 @@ GROUP BY y.facility_id, f.facility_name, y.receiver_id, y.payer_id
 ORDER BY overdue_amt DESC, claims DESC
 """
 
-_OVERDUE_SQL = _CLAIMS_CTE + """
-SELECT x.facility_id, f.facility_name, x.claim_id, x.receiver_id, x.receiver_name, x.payer_id, x.payer_name, x.member_id,
-       x.encounter_start::date encounter_date, x.first_sub, x.last_sub, x.net,
-       current_date - x.last_sub days_outstanding, x.emergency
-FROM x JOIN facilities f ON f.id = x.facility_id
-WHERE NOT x.remitted AND current_date - x.last_sub > x.od_days
-  AND (CAST(:payer AS text) IS NULL OR x.payer_id = :payer)
-  AND (CAST(:receiver AS text) IS NULL OR x.receiver_id = :receiver)
-ORDER BY days_outstanding DESC, x.net DESC
+# Overdue claims are by definition not remitted, so use only the claims CTE plus an anti-join with the same rule as
+# x.remitted (any RA dated on/after d0 - 730) instead of building the first-RA aggregate for every claim.
+_CLAIMS_ONLY_CTE = _CLAIMS_CTE.split("),\nr AS (")[0] + ")\n"
+_OVERDUE_SQL = _CLAIMS_ONLY_CTE + """
+SELECT c.facility_id, f.facility_name, c.claim_id, c.receiver_id, c.receiver_name, c.payer_id, c.payer_name, c.member_id,
+       c.encounter_start::date encounter_date, c.first_sub, c.last_sub, c.net,
+       current_date - c.last_sub days_outstanding, c.emergency
+FROM c JOIN facilities f ON f.id = c.facility_id
+WHERE current_date - c.last_sub > CASE WHEN c.emergency THEN least(:days, 7) ELSE :days END
+  AND NOT EXISTS (SELECT 1 FROM remittances r WHERE r.facility_id = c.facility_id AND r.claim_id = c.claim_id
+                    AND r.ra_date >= CAST(:d0 AS date) - 730)
+  AND (CAST(:payer AS text) IS NULL OR c.payer_id = :payer)
+  AND (CAST(:receiver AS text) IS NULL OR c.receiver_id = :receiver)
+ORDER BY days_outstanding DESC, c.net DESC
 LIMIT :limit
 """
 
@@ -109,9 +114,9 @@ WITH rs AS (
          coalesce(nullif(receiver_id, ''), payer_id) receiver_id
   FROM claims
   WHERE coalesce(resubmission_key, '') <> '' AND submission_date >= :d0
-    AND (CAST(:f AS int) IS NULL OR facility_id = :f)
+    AND (CAST(:f AS int[]) IS NULL OR facility_id = ANY(CAST(:f AS int[])))
     AND facility_id NOT IN (SELECT id FROM facilities WHERE facility_code = 'GHAF-001')),
-y AS (
+y AS MATERIALIZED (   -- MATERIALIZED: otherwise the correlated RA lookup is inlined and run once per aggregate (5x)
   SELECT rs.*, (SELECT min(r.ra_date) FROM remittances r
                 WHERE r.facility_id = rs.facility_id AND r.claim_id = rs.claim_id
                   AND r.ra_date >= rs.sub) ra
@@ -127,8 +132,14 @@ _RS_KEYS = ("rs_n", "rs_ra", "rs_w30", "rs_due", "rs_overdue", "rs_tat_sum")
 _EM_KEYS = ("em_n", "em_tat_n", "em_w7", "em_breach")
 
 
-def _scope(user: User, facility_id: Optional[int]) -> Optional[int]:
-    return resolve_facility(None, user, facility_id)
+def _scope(user: User, facility_id) -> Optional[list]:
+    """facility_id: one id or a comma list ("1,2,3"); empty = all the user may see. Returns a sorted id list,
+    or None for a Super Admin with no selection (all facilities)."""
+    ids = [int(p) for p in str(facility_id or "").split(",") if p.strip().lstrip("-").isdigit()]
+    if not ids:
+        allowed = allowed_facility_ids(None, user)
+        return None if allowed is None else sorted(allowed)
+    return sorted({resolve_facility(None, user, i) for i in ids})
 
 
 def _cached(key, fn):
@@ -234,7 +245,7 @@ def _group_tpa(rows, rs_rows=()):
 
 
 @router.get("/summary")
-def turnaround_summary(facility_id: Optional[int] = None,
+def turnaround_summary(facility_id: Optional[str] = None,
                        months: int = Query(6, ge=1, le=36),
                        days: int = Query(45, ge=1, le=730),
                        db: Session = Depends(get_db), user: User = Depends(get_current_user)):
@@ -242,6 +253,8 @@ def turnaround_summary(facility_id: Optional[int] = None,
     d0 = date.today() - timedelta(days=round(months * 30.44))
 
     def run():
+        # the per-claim sorts spill to disk at the default 4 MB; transaction-local, so nothing else is affected
+        db.execute(text("SET LOCAL work_mem = '64MB'"))
         rows = db.execute(text(_SUMMARY_SQL), {"f": facility_id, "d0": d0, "days": days}).mappings().all()
         rs_rows = db.execute(text(_RESUB_SQL), {"f": facility_id, "d0": d0}).mappings().all()
         tpas = _group_tpa(rows, rs_rows)
@@ -255,7 +268,7 @@ def turnaround_summary(facility_id: Optional[int] = None,
                 "emergency_days": min(days, 7), "sn_rules": {"ra_days": 45, "emergency_ra_days": 7, "resub_ra_days": 30},
                 "total": tot, "tpas": tpas, "as_of": time.strftime("%Y-%m-%d %H:%M")}
 
-    return _cached(("s3", facility_id, d0, days), run)
+    return _cached(("s3", tuple(facility_id or ()), d0, days), run)
 
 
 def _overdue_rows(db, facility_id, receiver, payer, days, d0, limit):
@@ -274,7 +287,7 @@ def _overdue_rows(db, facility_id, receiver, payer, days, d0, limit):
 
 
 @router.get("/overdue")
-def turnaround_overdue(facility_id: Optional[int] = None, receiver: Optional[str] = None,
+def turnaround_overdue(facility_id: Optional[str] = None, receiver: Optional[str] = None,
                        payer: Optional[str] = None,
                        days: int = Query(45, ge=1, le=730),
                        months: int = Query(12, ge=1, le=36),
@@ -290,11 +303,11 @@ def turnaround_overdue(facility_id: Optional[int] = None, receiver: Optional[str
                 "submitted_from": d0.isoformat(), "limit": limit, "truncated": len(claims) >= limit,
                 "claims": claims}
 
-    return _cached(("o3", facility_id, receiver, payer, days, d0, limit), run)
+    return _cached(("o3", tuple(facility_id or ()), receiver, payer, days, d0, limit), run)
 
 
 @router.get("/overdue.xlsx")
-def turnaround_overdue_xlsx(facility_id: Optional[int] = None, receiver: Optional[str] = None,
+def turnaround_overdue_xlsx(facility_id: Optional[str] = None, receiver: Optional[str] = None,
                             payer: Optional[str] = None,
                             days: int = Query(45, ge=1, le=730),
                             months: int = Query(12, ge=1, le=36),

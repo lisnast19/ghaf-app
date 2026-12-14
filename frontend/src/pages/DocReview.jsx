@@ -14,6 +14,7 @@ import { useSearchParams } from "react-router-dom";
 import apiClient from "../api/client";
 import { readFacility, saveFacility } from "../utils/facility";
 import useFacilityDefault from "../hooks/useFacilityDefault";
+import MultiSelect, { toParam } from "../components/MultiSelect";
 
 const TIERS = {
   A: { label: "Tier A · Claim query", chip: "gh-chip gh-chip-denied", note: "Fix before submission" },
@@ -162,27 +163,23 @@ function Findings({ facilityId, month, dash, filters, setFilters }) {
   useEffect(() => { setPage(1); }, [facilityId, month, filters]);
   useEffect(() => {
     if (!facilityId || !dash?.run) return;
-    apiClient.get("/docreview/findings", { params: { facility_id: facilityId, month, page, ...Object.fromEntries(Object.entries(filters).filter(([, v]) => v)) } })
+    apiClient.get("/docreview/findings", { params: { facility_id: facilityId, month, page, ...Object.fromEntries(Object.entries(filters).map(([k, v]) => [k, toParam(v)]).filter(([, v]) => v)) } })
       .then((r) => setData(r.data)).catch(() => setData(null));
   }, [facilityId, month, page, filters, dash]);
   if (!dash?.run) return <div className="gh-card p-4 text-sm text-slate-500">No completed check for this month yet.</div>;
-  const set = (k) => (e) => setFilters({ ...filters, [k]: e.target.value });
+  const set = (k) => (v) => setFilters({ ...filters, [k]: v });
   const replace = (f) => setData({ ...data, rows: data.rows.map((x) => (x.id === f.id ? f : x)) });
   return (
     <div className="gh-card space-y-3 p-4">
       <div className="flex flex-wrap gap-2">
-        <select className="gh-input" value={filters.tier} onChange={set("tier")}>
-          <option value="">All tiers</option>{Object.entries(TIERS).map(([t, s]) => <option key={t} value={t}>{s.label}</option>)}
-        </select>
-        <select className="gh-input" value={filters.category} onChange={set("category")}>
-          <option value="">All categories</option>{dash.categories.map((c) => <option key={c.category} value={c.category}>{c.category}</option>)}
-        </select>
-        <select className="gh-input" value={filters.clinician} onChange={set("clinician")}>
-          <option value="">All doctors</option>{dash.doctors.map((d) => <option key={d.clinician_id} value={d.clinician_id}>{d.name || d.clinician_id}</option>)}
-        </select>
-        <select className="gh-input" value={filters.review} onChange={set("review")}>
-          <option value="">Any review</option><option value="pending">Not reviewed</option><option value="Agree">Agree</option><option value="Not needed">Not needed</option>
-        </select>
+        <MultiSelect allLabel="All tiers" value={filters.tier} onChange={set("tier")}
+          options={Object.entries(TIERS).map(([t, s]) => ({ value: t, label: s.label }))} />
+        <MultiSelect allLabel="All categories" value={filters.category} onChange={set("category")}
+          options={dash.categories.map((c) => ({ value: c.category, label: c.category }))} />
+        <MultiSelect allLabel="All doctors" value={filters.clinician} onChange={set("clinician")}
+          options={dash.doctors.map((d) => ({ value: d.clinician_id, label: d.name || d.clinician_id }))} />
+        <MultiSelect allLabel="Any review" value={filters.review} onChange={set("review")}
+          options={[{ value: "pending", label: "Not reviewed" }, { value: "Agree", label: "Agree" }, { value: "Not needed", label: "Not needed" }]} />
       </div>
       {!data ? <p className="text-sm text-slate-500">Loading…</p> : (
         <>
@@ -291,7 +288,7 @@ export default function DocReview() {
   const [runs, setRuns] = useState([]);
   const [dash, setDash] = useState(null);
   const [tab, setTab] = useState(() => (params.get("clinician") ? "findings" : "dashboard"));
-  const [filters, setFilters] = useState({ tier: "", category: "", clinician: params.get("clinician") || "", review: "" });
+  const [filters, setFilters] = useState({ tier: [], category: [], clinician: params.get("clinician") ? [params.get("clinician")] : [], review: [] });
   const [msg, setMsg] = useState("");
 
   useEffect(() => {
@@ -350,7 +347,7 @@ export default function DocReview() {
             {[["dashboard", "Dashboard"], ["findings", "Findings"], ["patterns", "Payer patterns"], ["downloads", "Downloads"]].map(([k, l]) => (
               <button key={k} className={tab === k ? "gh-btn gh-btn-sm" : "gh-btn-secondary gh-btn-sm"} onClick={() => setTab(k)}>{l}</button>))}
           </div>
-          {tab === "dashboard" && <Dashboard dash={dash} onDoctor={(c) => { setFilters({ ...filters, clinician: c }); setTab("findings"); }} />}
+          {tab === "dashboard" && <Dashboard dash={dash} onDoctor={(c) => { setFilters({ ...filters, clinician: [c] }); setTab("findings"); }} />}
           {tab === "findings" && <Findings facilityId={facilityId} month={month} dash={dash} filters={filters} setFilters={setFilters} />}
           {tab === "patterns" && <PayerPatterns facilityId={facilityId} month={month} />}
           {tab === "downloads" && <Downloads facilityId={facilityId} month={month} fac={fac} dash={dash} />}

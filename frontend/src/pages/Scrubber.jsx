@@ -12,6 +12,7 @@ import api from "../api/client";
 import { readFacility, saveFacility } from "../utils/facility";
 import { toast, confirmDialog } from "../utils/notify";
 import useFacilityDefault from "../hooks/useFacilityDefault";
+import MultiSelect from "../components/MultiSelect";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -840,7 +841,7 @@ function ClaimQueriesPanel({ sessionId }) {
   const [rows, setRows] = useState([]);
   const [loading, setLoading] = useState(false);
   const [opts, setOpts] = useState(EXPORT_DEFAULT);
-  const [type, setType] = useState("ALL");
+  const [type, setType] = useState([]);
 
   useEffect(() => {
     if (!sessionId) return;
@@ -860,7 +861,7 @@ function ClaimQueriesPanel({ sessionId }) {
   }
 
   const types = [...new Set(rows.map((r) => r.query_type))].sort();
-  const shown = type === "ALL" ? rows : rows.filter((r) => r.query_type === type);
+  const shown = !type.length ? rows : rows.filter((r) => type.includes(r.query_type));
   const corrections = rows.filter((r) => r.status === "CORRECTION APPLIED").length;
 
   return (
@@ -876,11 +877,7 @@ function ClaimQueriesPanel({ sessionId }) {
           )}
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <select value={type} onChange={(e) => setType(e.target.value)}
-            className="gh-input px-2 py-1.5 text-xs">
-            <option value="ALL">All query types</option>
-            {types.map((t) => <option key={t} value={t}>{t}</option>)}
-          </select>
+          <MultiSelect options={types} value={type} onChange={setType} allLabel="All query types" />
           <ExportControls value={opts} onChange={setOpts} />
           <button onClick={handleDownload} disabled={!rows.length} title={!rows.length ? "No queries in this batch" : undefined}
             className="gh-btn gh-btn-sm">

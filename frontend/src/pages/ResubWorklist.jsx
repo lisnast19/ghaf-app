@@ -9,6 +9,7 @@
  */
 import { useEffect, useMemo, useState } from "react";
 import apiClient from "../api/client";
+import MultiSelect from "../components/MultiSelect";
 import BulkResub from "./BulkResub";
 import Ra21Resub from "./Ra21Resub";
 import { useAuth } from "../context/AuthContext";
@@ -135,7 +136,7 @@ export default function ResubWorklist() {
   const [error, setError] = useState(null);
   const [expanded, setExpanded] = useState(null);
   const [saving, setSaving] = useState(null);
-  const [filters, setFilters] = useState({ q: "", owner: "", priority: "", category: "", route: "" });
+  const [filters, setFilters] = useState({ q: "", owner: [], priority: [], category: [], route: "" });
   const [limit, setLimit] = useState(200);
   const [groupByClaim, setGroupByClaim] = useState(true);
   const [openClaims, setOpenClaims] = useState(new Set());
@@ -251,9 +252,9 @@ export default function ResubWorklist() {
   const categories = useMemo(() => [...new Set(items.map(x => x.category))].sort(), [items]);
 
   const shown = (lists[tab] || []).filter(x =>
-    (!filters.owner || x.owner === filters.owner) &&
-    (!filters.priority || x.priority === filters.priority) &&
-    (!filters.category || x.category === filters.category) &&
+    (!filters.owner.length || filters.owner.includes(x.owner)) &&
+    (!filters.priority.length || filters.priority.includes(x.priority)) &&
+    (!filters.category.length || filters.category.includes(x.category)) &&
     (!filters.route || tab !== "reconciliation" || x.recon_route === filters.route) &&
     (!filters.q || `${x.claim_id} ${x.denial_code} ${x.receiver} ${x.payer} ${x.authorization_id} ${x.clinician} ${x.member_id}`.toLowerCase().includes(filters.q.toLowerCase()))
   );
@@ -445,24 +446,17 @@ export default function ResubWorklist() {
               onChange={e => setFilters(f => ({ ...f, q: e.target.value }))}
               className="gh-input min-w-64 flex-1 py-1.5" />
             {!facilityView && (
-              <select value={filters.owner} onChange={e => setFilters(f => ({ ...f, owner: e.target.value }))}
-                className="gh-input px-2 py-1.5">
-                <option value="">All owners</option><option>Ghaf</option><option>Facility</option>
-              </select>
+              <MultiSelect allLabel="All owners" value={filters.owner} options={["Ghaf", "Facility"]}
+                onChange={v => setFilters(f => ({ ...f, owner: v }))} />
             )}
             <label className="flex items-center gap-2 rounded border border-sage-line px-3 py-1.5 text-sm text-ink">
               <input type="checkbox" checked={groupByClaim} onChange={e => { setGroupByClaim(e.target.checked); setOpenClaims(new Set()); }} />
               Group by claim
             </label>
-            <select value={filters.priority} onChange={e => setFilters(f => ({ ...f, priority: e.target.value }))}
-              className="gh-input px-2 py-1.5">
-              <option value="">All priorities</option><option>P1</option><option>P2</option><option>P3</option>
-            </select>
-            <select value={filters.category} onChange={e => setFilters(f => ({ ...f, category: e.target.value }))}
-              className="gh-input px-2 py-1.5">
-              <option value="">All categories</option>
-              {categories.map(c => <option key={c}>{c}</option>)}
-            </select>
+            <MultiSelect allLabel="All priorities" value={filters.priority} options={["P1", "P2", "P3"]}
+              onChange={v => setFilters(f => ({ ...f, priority: v }))} />
+            <MultiSelect allLabel="All categories" value={filters.category} options={categories}
+              onChange={v => setFilters(f => ({ ...f, category: v }))} />
           </div>
 
           <div className="gh-card overflow-hidden">

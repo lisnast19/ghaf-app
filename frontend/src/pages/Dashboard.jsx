@@ -2,7 +2,8 @@ import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import apiClient from "../api/client";
 import DashboardTables, { TABLE_TABS } from "./DashboardTables";
-import useFacilityDefault from "../hooks/useFacilityDefault";
+import { useIsSuperAdmin } from "../hooks/useFacilityDefault";
+import MultiSelect, { toParam } from "../components/MultiSelect";
 import { readRange, saveRange } from "../utils/period";
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -184,10 +185,17 @@ function CycleChart({ data }) {
 export default function Dashboard() {
   const P = useMemo(presets, []);
   const [facilities, setFacilities] = useState([]);
-  const [facilityId, setFacilityId] = useState(() => {
-    try { return localStorage.getItem("ghaf_dash_facility_id") || ""; } catch { return ""; }
+  // [] = all facilities (the default). Saved as a comma list; the old single-id key is ignored.
+  const [facilityIds, setFacilityIds] = useState(() => {
+    try { return (localStorage.getItem("ghaf_dash_facility_ids") || "").split(",").filter(Boolean); } catch { return []; }
   });
-  const isSuperAdmin = useFacilityDefault(facilities, facilityId, setFacilityId);
+  const isSuperAdmin = useIsSuperAdmin();
+  // drop saved ids that are not in this page's list (e.g. the hidden demo clinic, or a facility no longer allowed)
+  useEffect(() => {
+    if (!facilities.length) return;
+    const ok = facilityIds.filter((id) => facilities.some((f) => String(f.id) === String(id)));
+    if (ok.length !== facilityIds.length) setFacilityIds(ok);
+  }, [facilities, facilityIds]);
   const [range, setRange] = useState(() => { const r = readRange(); return { from: r.from, to: r.to }; });
   useEffect(() => { if (range.from && range.to && range.from <= range.to) saveRange(range); }, [range]);
   const [data, setData] = useState(null);
@@ -208,17 +216,17 @@ export default function Dashboard() {
   }, []);
 
   useEffect(() => {
-    try { localStorage.setItem("ghaf_dash_facility_id", facilityId); } catch { /* private window */ }
+    try { localStorage.setItem("ghaf_dash_facility_ids", facilityIds.join(",")); } catch { /* private window */ }
     if (!range.from || !range.to || range.from > range.to) return;
-    if (!isSuperAdmin && !facilityId) return;   // wait until their own facility is picked
     setLoading(true); setError(null);
     const q = new URLSearchParams({ date_from: range.from, date_to: range.to });
-    if (facilityId) q.set("facility_id", facilityId);
+    const fp = toParam(facilityIds);   // omitted = all (for non-admins: all of their own facilities)
+    if (fp) q.set("facility_id", fp);
     apiClient.get(`/dashboard/cycle?${q}`, { timeout: 120000 })
       .then((r) => setData(r.data))
       .catch((err) => setError(err.response?.data?.detail || "Couldn't load the claim cycle."))
       .finally(() => setLoading(false));
-  }, [facilityId, range, isSuperAdmin]);
+  }, [facilityIds, range]);
 
   const t = data?.total;
   const months = data?.months || [];
@@ -270,11 +278,9 @@ export default function Dashboard() {
           <span>to</span>
           <input type="date" className={field} value={range.to} min={range.from} aria-label="Encounter to"
                  onChange={(e) => setRange((r) => ({ ...r, to: e.target.value }))} />
-          <select className={`${field} w-full min-w-0 sm:w-auto sm:min-w-[240px]`} value={facilityId} aria-label="Facility"
-                  onChange={(e) => setFacilityId(e.target.value)}>
-            {isSuperAdmin && <option value="" className="text-ink">All facilities</option>}
-            {facilities.map((f) => <option key={f.id} value={f.id} className="text-ink">{f.facility_name}</option>)}
-          </select>
+          <MultiSelect className="w-full min-w-0 text-ink sm:w-auto sm:min-w-[240px]" allLabel="All facilities"
+                       options={facilities.map((f) => ({ value: String(f.id), label: f.facility_name }))}
+                       value={facilityIds} onChange={setFacilityIds} />
         </div>
       </div>
 
@@ -304,7 +310,7 @@ export default function Dashboard() {
         </div>
       </div>
 
-      {tab !== "cycle" ? <DashboardTables tab={tab} facilityId={facilityId} range={range} /> : (<>
+      {tab !== "cycle" ? <DashboardTables tab={tab} facilityId={toParam(facilityIds) || ""} range={range} /> : (<>
       {error && (
         <div className="flex items-center justify-between gap-3 rounded-2xl border border-denied/25 bg-denied/[0.06] p-4 text-sm text-denied">
           {error}

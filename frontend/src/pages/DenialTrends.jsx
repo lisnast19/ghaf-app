@@ -9,8 +9,7 @@ import { useSearchParams } from "react-router-dom";
 import apiClient from "../api/client";
 import DenialDrill from "./DenialDrill";
 import { useAuth } from "../context/AuthContext";
-import { readFacility, saveFacility } from "../utils/facility";
-import useFacilityDefault from "../hooks/useFacilityDefault";
+import MultiSelect, { toParam } from "../components/MultiSelect";
 import { presets, readRange, saveRange } from "../utils/period";
 
 const TrendChart = lazy(() =>
@@ -145,9 +144,15 @@ export default function DenialTrends() {
   const [facilities, setFacilities] = useState([]);
   const [params] = useSearchParams();
   // a link (e.g. from Facility alerts) can name the facility: ?facility_id=7; otherwise the last one used
-  const [facilityId, setFacilityId] = useState(() => (isAdmin ? (params.get("facility_id") ?? readFacility("")) : String(user?.facility_id || "")));
-  const isSuperAdmin = useFacilityDefault(facilities, facilityId, setFacilityId);
-  const [payer, setPayer] = useState(() => params.get("payer") || "");
+  const csv = v => (v ? String(v).split(",").map(x => x.trim()).filter(Boolean) : []);
+  // a link (?facility_id=7 or 7,9) can preselect facilities; otherwise all facilities ([] = all, the default)
+  const [facilityIds, setFacilityIds] = useState(() => (isAdmin ? csv(params.get("facility_id")) : []));
+  const [payers, setPayers] = useState(() => csv(params.get("payer")));
+  // what is sent: Admin = the ticked facilities that are in the (GHAF-001-free) list; others = their own facility
+  const facilityId = isAdmin
+    ? (toParam(facilities.length ? facilityIds.filter(id => facilities.some(f => String(f.id) === String(id))) : facilityIds) || "")
+    : String(user?.facility_id || "");
+  const payer = toParam(payers) || "";
   // same treatment-date period as the Dashboard and Facility alerts (shared, default Last 12 months)
   const [range, setRange] = useState(() => { const r = readRange(); return { from: r.from, to: r.to }; });
   useEffect(() => { if (range.from && range.to && range.from <= range.to) saveRange(range); }, [range]);
@@ -213,7 +218,17 @@ export default function DenialTrends() {
       .then(r => setCats(r.data)).catch(() => setCats(null));
   }, [facilityId, payer, range.from, range.to]);
 
-  const payerOptions = monthly?.payers || [];
+  // payer list for the current facilities, kept while payers are ticked (the server answer only lists the ticked ones)
+  const [payerList, setPayerList] = useState([]);
+  useEffect(() => {
+    if (!monthly?.payers) return;
+    setPayerList(prev => {
+      if (!payers.length) return monthly.payers;
+      const seen = new Set(prev.map(p => p.payer));
+      return [...prev, ...monthly.payers.filter(p => !seen.has(p.payer)), ...payers.filter(x => !seen.has(x) && !monthly.payers.some(p => p.payer === x)).map(x => ({ payer: x }))];
+    });
+  }, [monthly]);   // eslint-disable-line react-hooks/exhaustive-deps
+  const payerOptions = payerList;
   const [attnFirst, setAttnFirst] = useState(true);
   const rows = useMemo(() => {
     // whole period: add each payer x code up over the months
@@ -275,20 +290,15 @@ export default function DenialTrends() {
           {isAdmin && (
             <label className="min-w-[200px] flex-1">
               <span className="gh-label mb-1 block">Facility</span>
-              <select className="gh-input w-full" value={facilityId}
-                onChange={e => { setFacilityId(e.target.value); saveFacility(e.target.value); setPayer(""); }}>
-                {isSuperAdmin && <option value="">All facilities</option>}
-                {facilities.map(f => <option key={f.id} value={f.id}>{f.facility_name}</option>)}
-              </select>
+              <MultiSelect className="w-full" allLabel="All facilities" value={facilityIds}
+                options={facilities.map(f => ({ value: String(f.id), label: f.facility_name }))}
+                onChange={v => { setFacilityIds(v); setPayers([]); }} />
             </label>
           )}
           <label className="min-w-[200px] flex-1">
             <span className="gh-label mb-1 block">Payer / TPA</span>
-            <select className="gh-input w-full" value={payer} onChange={e => setPayer(e.target.value)}>
-              <option value="">All payers</option>
-              {payer && !payerOptions.some(p => p.payer === payer) && <option value={payer}>{payer}</option>}
-              {payerOptions.map(p => <option key={p.payer} value={p.payer}>{p.payer}{p.name ? ` — ${p.name}` : ""}</option>)}
-            </select>
+            <MultiSelect className="w-full" allLabel="All payers" value={payers} onChange={setPayers}
+              options={payerOptions.map(p => ({ value: p.payer, label: `${p.payer}${p.name ? ` — ${p.name}` : ""}` }))} />
           </label>
           <label className="w-44">
             <span className="gh-label mb-1 block">Treatment month</span>

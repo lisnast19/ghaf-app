@@ -81,8 +81,36 @@ def _rules_for(code: str) -> list[dict]:
     return out
 
 
-def _scope(user: User, facility_id: Optional[int]) -> Optional[int]:
-    return resolve_facility(None, user, facility_id)
+def _csv(v) -> list:
+    """'1,2,3' / 7 / None -> list of non-empty strings (single values stay backward compatible)."""
+    if v is None:
+        return []
+    if isinstance(v, (list, tuple)):
+        return [str(x).strip() for x in v if str(x).strip()]
+    return [x.strip() for x in str(v).split(",") if x.strip()]
+
+
+def _scope(user: User, facility_id) -> Optional[tuple]:
+    """facility_id may be one id or a comma list. Returns a sorted tuple of allowed ids, or None = all."""
+    ids = _csv(facility_id)
+    if not ids:
+        one = resolve_facility(None, user, None)
+        return (int(one),) if one is not None else None
+    try:
+        ints = [int(x) for x in ids]
+    except ValueError:
+        raise HTTPException(status_code=422, detail="facility_id must be a number or a comma list of numbers")
+    return tuple(sorted({int(resolve_facility(None, user, x)) for x in ints}))
+
+
+def _payers(payer) -> Optional[tuple]:
+    """payer may be one code or a comma list; returns an upper-cased tuple or None = all payers."""
+    ps = _csv(payer)
+    return tuple(sorted({x.upper() for x in ps})) if ps else None
+
+
+def _l(t):
+    return list(t) if t else None
 
 
 def _period(date_from: Optional[date], date_to: Optional[date]):
@@ -204,24 +232,25 @@ GROUP BY 1"""}
 
 def _rates(db: Session, fid, payer, d0, d1) -> dict:
     """{treatment month: (denied, remitted)} - the Dashboard's denied / remitted."""
+    payer = _payers(payer)
     key = ("rate", fid, payer, d0, d1)
     hit = _CACHE.get(key)
     if hit and time.time() - hit[0] < TTL:
         return hit[1]
     pexpr = "upper(coalesce(nullif(c.receiver_id, ''), nullif(c.payer_id, '')))"
-    sql = _MONTH_RATE_SQL["all"].format(fac="AND o.facility_id = :fid" if fid else "",
-                                        payer=f"AND {pexpr} = upper(:payer)" if payer else "")
+    sql = _MONTH_RATE_SQL["all"].format(fac="AND o.facility_id = ANY(:fid)" if fid else "",
+                                        payer=f"AND {pexpr} = ANY(:payer)" if payer else "")
     from ..services import claim_cycle
     claim_cycle.ensure(db)
     out = {r["month"]: (float(r["denied"] or 0), float(r["remitted"] or 0))
-           for r in db.execute(text(sql), {"d0": d0, "d1": d1, "fid": fid, "payer": payer}).mappings()}
+           for r in db.execute(text(sql), {"d0": d0, "d1": d1, "fid": _l(fid), "payer": _l(payer)}).mappings()}
     _CACHE[key] = (time.time(), out)
     return out
 
 
 def _agg_sql(fid, payer, detail: bool = False) -> str:
-    return _FINAL_SQL.format(cfac="AND c.facility_id = :fid" if fid else "",
-                             cpayer="AND upper(coalesce(nullif(c.receiver_id, ''), nullif(c.payer_id, ''))) = upper(:payer)" if payer else "",
+    return _FINAL_SQL.format(cfac="AND c.facility_id = ANY(:fid)" if fid else "",
+                             cpayer="AND upper(coalesce(nullif(c.receiver_id, ''), nullif(c.payer_id, ''))) = ANY(:payer)" if payer else "",
                              extra="lu.act, lu.reason," if detail else "",
                              gextra=", lu.act, lu.reason" if detail else "")
 
@@ -229,7 +258,8 @@ def _agg_sql(fid, payer, detail: bool = False) -> str:
 AMOUNT_BASIS = {"all": "denied after resubmissions (Final Rejection + Resub Rejected), same as the Dashboard; months are treatment months"}
 
 
-def _aggregate(db: Session, fid: Optional[int], payer: Optional[str], d0, d1, detail: bool = False) -> list[dict]:
+def _aggregate(db: Session, fid, payer, d0, d1, detail: bool = False) -> list[dict]:
+    payer = _payers(payer)
     key = ("agg", fid, payer, d0, d1, detail)
     hit = _CACHE.get(key)
     if hit and time.time() - hit[0] < TTL:
@@ -237,7 +267,7 @@ def _aggregate(db: Session, fid: Optional[int], payer: Optional[str], d0, d1, de
     from ..services import claim_cycle
     claim_cycle.ensure(db)
     rows = [dict(r) for r in db.execute(text(_agg_sql(fid, payer, detail)),
-                                         {"d0": d0, "d1": d1, "fid": fid, "payer": payer}).mappings()]
+                                         {"d0": d0, "d1": d1, "fid": _l(fid), "payer": _l(payer)}).mappings()]
     for r in rows:
         r["amount"] = float(r["amount"] or 0)
     _CACHE[key] = (time.time(), rows)
@@ -250,7 +280,7 @@ def _pct(cur: float, prev: float) -> Optional[float]:
 
 @router.get("/monthly")
 def monthly(
-    facility_id: Optional[int] = None,
+    facility_id: Optional[str] = None,   # one id or a comma list
     payer: Optional[str] = None,
     stage: str = Query("all", pattern="^(new|redenied|all)$"),
     months: Optional[int] = Query(None, ge=1, le=24),
@@ -311,7 +341,7 @@ def monthly(
 
 @router.get("/rule-coverage")
 def rule_coverage(
-    facility_id: Optional[int] = None,
+    facility_id: Optional[str] = None,   # one id or a comma list
     payer: Optional[str] = None,
     stage: str = Query("all", pattern="^(new|redenied|all)$"),
     months: Optional[int] = Query(None, ge=1, le=24),
@@ -389,7 +419,7 @@ def rule_coverage(
 
 @router.get("/export.xlsx")
 def export_xlsx(
-    facility_id: Optional[int] = None,
+    facility_id: Optional[str] = None,   # one id or a comma list
     payer: Optional[str] = None,
     stage: str = Query("all", pattern="^(new|redenied|all)$"),
     months: Optional[int] = Query(None, ge=1, le=24),
@@ -522,6 +552,7 @@ GROUP BY 1, 2
 def _patterns(db, rows, fid, payer, month, d0, d1, top_n=12):
     """Service x principal diagnosis pairs behind a denial code, with how often the pair is denied when
     remitted (same RA window, payer and facility), the most used TPA remark and the main clinician."""
+    payer = _payers(payer)
     from collections import Counter, defaultdict
     if not rows:
         return []
@@ -533,10 +564,10 @@ def _patterns(db, rows, fid, payer, month, d0, d1, top_n=12):
     top = sorted(g.items(), key=lambda kv: -sum(x["amt"] for x in kv[1]))[:top_n]
     since, until = _month_range(month, d0, d1)
     sql = _RATE_SQL.format(
-        ofac="AND facility_id = :fid" if fid else "",
-        payer="AND upper(coalesce(nullif(c.receiver_id, ''), nullif(c.payer_id, ''), r.payer_id)) = upper(:payer)" if payer else "")
+        ofac="AND facility_id = ANY(:fid)" if fid else "",
+        payer="AND upper(coalesce(nullif(c.receiver_id, ''), nullif(c.payer_id, ''), r.payer_id)) = ANY(:payer)" if payer else "")
     billed = {(x.act, x.dx): (x.n, float(x.amt or 0)) for x in db.execute(text(sql), {
-        "since": since, "until": until, "fid": fid, "payer": payer,
+        "since": since, "until": until, "fid": _l(fid), "payer": _l(payer),
         "acts": list({k[0] for k, _ in top})})}
     out = []
     for (act, dxc), rs in top:
@@ -601,6 +632,7 @@ def _month_range(month: Optional[str], d0, d1):
 
 
 def _drill_rows(db, fid, payer, code, month, d0, d1):
+    payer = _payers(payer)
     since, until = _month_range(month, d0, d1)
     key = ("drill", fid, payer, code, since, until)
     hit = _CACHE.get(key)
@@ -609,10 +641,10 @@ def _drill_rows(db, fid, payer, code, month, d0, d1):
     from ..services import claim_cycle
     claim_cycle.ensure(db)
     sql = _DRILL_SQL.format(
-        ofac="AND o.facility_id = :fid" if fid else "",
-        payer="AND upper(coalesce(nullif(c.receiver_id, ''), nullif(c.payer_id, ''))) = upper(:payer)" if payer else "")
+        ofac="AND o.facility_id = ANY(:fid)" if fid else "",
+        payer="AND upper(coalesce(nullif(c.receiver_id, ''), nullif(c.payer_id, ''))) = ANY(:payer)" if payer else "")
     rows = [dict(r) for r in db.execute(text(sql), {"since": since, "until": until, "code": code,
-                                                     "fid": fid, "payer": payer}).mappings()]
+                                                     "fid": _l(fid), "payer": _l(payer)}).mappings()]
     for r in rows:
         r["amt"] = float(r["amt"] or 0)
         # several reasons are often joined with "~" — keep each as its own theme
@@ -641,7 +673,7 @@ def _top(rows, keyf, n=10):
 @router.get("/drilldown")
 def drilldown(
     code: str,
-    facility_id: Optional[int] = None,
+    facility_id: Optional[str] = None,   # one id or a comma list
     payer: Optional[str] = None,
     month: Optional[str] = Query(None, pattern=r"^\d{4}-\d{2}$"),
     stage: str = Query("all", pattern="^(new|redenied|all)$"),
@@ -696,7 +728,7 @@ def drilldown(
 @router.get("/drilldown.xlsx")
 def drilldown_xlsx(
     code: str,
-    facility_id: Optional[int] = None,
+    facility_id: Optional[str] = None,   # one id or a comma list
     payer: Optional[str] = None,
     month: Optional[str] = Query(None, pattern=r"^\d{4}-\d{2}$"),
     stage: str = Query("all", pattern="^(new|redenied|all)$"),
@@ -812,7 +844,7 @@ GROUP BY 1, 3
 
 @router.get("/resub-outcomes")
 def resub_outcomes(
-    facility_id: Optional[int] = None,
+    facility_id: Optional[str] = None,   # one id or a comma list
     payer: Optional[str] = None,
     months: int = Query(3, ge=1, le=12),
     db: Session = Depends(get_db),
@@ -821,15 +853,16 @@ def resub_outcomes(
     """Outcome of resubmitted lines by payer x original denial code (resubmissions sent in the last N months)."""
     from collections import Counter
     fid = _scope(user, facility_id)
+    payer = _payers(payer)
     since, until = _month_start(months - 1), date.today() + __import__("datetime").timedelta(days=1)
     key = ("outcomes", fid, payer, months, date.today())
     hit = _CACHE.get(key)
     if hit and time.time() - hit[0] < TTL:
         return hit[1]
-    sql = _OUTCOME_SQL.format(fac_c="AND c.facility_id = :fid" if fid else "",
-                              payer="AND c0.payer = upper(:payer)" if payer else "")
+    sql = _OUTCOME_SQL.format(fac_c="AND c.facility_id = ANY(:fid)" if fid else "",
+                              payer="AND c0.payer = ANY(:payer)" if payer else "")
     out = []
-    for r in db.execute(text(sql), {"since": since, "until": until, "fid": fid, "payer": payer}).mappings():
+    for r in db.execute(text(sql), {"since": since, "until": until, "fid": _l(fid), "payer": _l(payer)}).mappings():
         answered = r["paid_full"] + r["paid_part"] + r["redenied"]
         themes = Counter()
         for t in (r["remarks"] or []):
@@ -864,7 +897,7 @@ _CAT_SQL = _AGG_SQL.replace(
 
 @router.get("/categories")
 def categories(
-    facility_id: Optional[int] = None,
+    facility_id: Optional[str] = None,   # one id or a comma list
     payer: Optional[str] = None,
     stage: str = Query("all", pattern="^(new|redenied|all)$"),
     months: Optional[int] = Query(None, ge=1, le=24),
@@ -877,6 +910,7 @@ def categories(
     from ..services.denial_category import classify
     from ..services.resub_worklist import _matcher, ensure_playbook
     fid = _scope(user, facility_id)
+    payer = _payers(payer)
     d0, d1 = _period(date_from, date_to)
     key = ("cat", fid, payer, d0, d1)
     hit = _CACHE.get(key)

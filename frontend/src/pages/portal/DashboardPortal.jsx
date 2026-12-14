@@ -5,6 +5,7 @@
  * scopes the page to that client's facilities. Summaries only — no claim, patient or member IDs.
  */
 import { useEffect, useState } from "react";
+import MultiSelect, { toParam } from "../../components/MultiSelect";
 import axios from "axios";
 
 const api = axios.create({ baseURL: "/api/portal" });
@@ -177,7 +178,7 @@ function Skeleton() {
 
 export default function DashboardPortal() {
   const [months, setMonths] = useState(12);
-  const [fid, setFid] = useState("");
+  const [fids, setFids] = useState([]);   // [] = all of this link's facilities
   const [d, setD] = useState(null);
   const [err, setErr] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -185,11 +186,11 @@ export default function DashboardPortal() {
   useEffect(() => {
     if (!token()) { setErr("This link is missing its access key."); setLoading(false); return; }
     setLoading(true);
-    api.get("/dashboard", { params: { months, ...(fid ? { facility_id: fid } : {}) }, timeout: 120000 })
+    api.get("/dashboard", { params: { months, facility_id: toParam(fids) }, timeout: 120000 })
       .then((r) => { setD(r.data); setErr(null); })
       .catch((e) => setErr(e.response?.status === 401 ? "This link has expired or been switched off. Please contact Ghaf." : "Could not load the dashboard."))
       .finally(() => setLoading(false));
-  }, [months, fid]);
+  }, [months, fids.join(",")]);   // eslint-disable-line react-hooks/exhaustive-deps
 
   const t = d?.total;
   const remitted = t ? t.net - t.awaiting : 0;
@@ -215,10 +216,9 @@ export default function DashboardPortal() {
                 Last {m} months</button>
             ))}
             {d?.facilities?.length > 1 && (
-              <select aria-label="Facility" value={fid || d.facility_id} onChange={(e) => setFid(e.target.value)}
-                className="max-w-full rounded-full border-0 bg-white/10 px-4 py-1.5 text-xs font-semibold text-white ring-1 ring-white/20 focus:outline-none focus:ring-2 focus:ring-white/60">
-                {d.facilities.map((f) => <option key={f.id} value={f.id} className="text-ink">{f.name}</option>)}
-              </select>
+              <MultiSelect className="max-w-full text-ink" allLabel="All facilities"
+                options={d.facilities.map((f) => ({ value: String(f.id), label: f.name }))}
+                value={fids} onChange={setFids} />
             )}
             {loading && d && <span className="text-xs text-white/60">Updating…</span>}
           </div>

@@ -1,7 +1,7 @@
 """
 dashboard.py — Claim cycle status for the Dashboard.
 
-  GET /api/dashboard/cycle?facility_id=&date_from=&date_to=   claims by encounter date, where each one is in the cycle
+  GET /api/dashboard/cycle?facility_id=1,2&date_from=&date_to=   claims (facility_id: one id or a comma list; omit = all) by encounter date, where each one is in the cycle
 
 One row per claim (latest submission; amount = the ORIGINAL submission's net, Claim Cycle V2). Paid = all RAs for the claim, capped at the
 claim net. Denied = Final Rejection (no resubmission, 21-day window closed) + Resub Rejected (resubmission denied
@@ -31,7 +31,7 @@ _cache: dict = {}
 _SQL = """
 WITH o AS (   -- the shared claim-cycle calculation (services/claim_cycle.py); month = ORIGINAL treatment date
   SELECT * FROM claim_outcome(current_date)
-  WHERE enc0 >= :d0 AND enc0 < :d1 AND (CAST(:f AS int) IS NULL OR facility_id = :f)
+  WHERE enc0 >= :d0 AND enc0 < :d1 AND (CAST(:fs AS int[]) IS NULL OR facility_id = ANY(CAST(:fs AS int[])))
     AND facility_id NOT IN (SELECT id FROM facilities WHERE facility_code = 'GHAF-001')),
 x AS (
   SELECT to_char(o.enc0, 'YYYY-MM') m, o.net, o.remitted, least(greatest(o.paid, 0), o.net) paid, o.denied, o.in_progress,
@@ -58,9 +58,9 @@ AMOUNTS = ("net", "paid", "denied", "in_progress", "awaiting", "overdue", "resub
 
 
 @router.get("/cycle")
-def claim_cycle(facility_id: Optional[int] = None, date_from: Optional[date] = None, date_to: Optional[date] = None,
+def claim_cycle(facility_id: Optional[str] = None, date_from: Optional[date] = None, date_to: Optional[date] = None,
                 db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    facility_id = resolve_facility(db, user, facility_id)
+    facility_id = _resolve_ids(db, user, facility_id)
     d1 = date_to or date.today()
     d0 = date_from or (d1.replace(day=1) - timedelta(days=335)).replace(day=1)
     if d0 > d1:
@@ -77,6 +77,32 @@ def claim_cycle(facility_id: Optional[int] = None, date_from: Optional[date] = N
 
 
 _busy: set = set()
+
+
+def parse_ids(v) -> list[int]:
+    """"1,2,3" (or a single id) -> [1, 2, 3]; empty -> []."""
+    if v is None:
+        return []
+    try:
+        return sorted({int(x) for x in str(v).split(",") if x.strip()})
+    except ValueError:
+        raise HTTPException(400, "facility_id must be an id or a comma-separated list of ids")
+
+
+def _resolve_ids(db, user, raw):
+    """Facility ids to query as a sorted tuple, or None for all (Super Admin). Others: every id must be theirs;
+    none given = all of theirs."""
+    ids = parse_ids(raw)
+    allowed = allowed_facility_ids(db, user)
+    if allowed is None:
+        return tuple(ids) or None
+    if not ids:
+        if not allowed:
+            raise HTTPException(400, "Choose a facility")
+        return tuple(sorted(int(a) for a in allowed))
+    for i in ids:
+        check_facility(db, user, i)
+    return tuple(ids)
 
 
 def _refresh(facility_id, d0, d1):
@@ -107,11 +133,12 @@ def _build(db, facility_id, d0, d1):
     key = (facility_id, d0, d1)
     from ..services import claim_cycle
     claim_cycle.ensure(db)
-    rows = db.execute(text(_SQL), {"f": facility_id, "d0": d0, "d1": d1 + timedelta(days=1)}).mappings().all()
+    rows = db.execute(text(_SQL), {"fs": list(facility_id) if facility_id else None, "d0": d0, "d1": d1 + timedelta(days=1)}).mappings().all()
     months = [{"month": r["m"], **{k: int(r[k] or 0) for k in COUNTS}, **{k: round(float(r[k] or 0), 2) for k in AMOUNTS}}
               for r in rows]
     total = {k: sum(m[k] for m in months) for k in COUNTS + AMOUNTS}
-    out = {"facility_id": facility_id, "date_from": d0.isoformat(), "date_to": d1.isoformat(),
+    out = {"facility_id": facility_id[0] if facility_id and len(facility_id) == 1 else None,
+           "facility_ids": list(facility_id) if facility_id else None, "date_from": d0.isoformat(), "date_to": d1.isoformat(),
            "total": total, "months": months, "as_of": time.strftime("%Y-%m-%d %H:%M")}
     _cache[key] = (time.time(), out)
     if len(_cache) > 200:

@@ -24,7 +24,7 @@ from datetime import date
 import time
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
@@ -109,6 +109,10 @@ def get_rule_stats(
     from ..services import claim_cycle
     claim_cycle.ensure(db)
     d0, d1 = dt._period(date_from, date_to)
+    # The planner estimates ~1 scrub finding and nested-loops it against every claim_cycle row in the period
+    # (billions of comparisons on big facilities). A hash join gives the same rows in seconds; scoped to this
+    # transaction and switched back on straight after.
+    db.execute(text("SET LOCAL enable_nestloop = off"))
     rows = db.execute(
         text("""
         WITH scrub_claims AS (
@@ -158,6 +162,7 @@ def get_rule_stats(
         """),
         {"fid": facility_id, "d0": d0, "d1": d1},
     ).mappings().all()
+    db.execute(text("SET LOCAL enable_nestloop = on"))
 
     result = []
     for r in rows:
@@ -540,10 +545,24 @@ def get_file_denial_summary(
 
     rows = db.execute(
         text("""
-        WITH """ + ORIG_CTE + """
-        SELECT
-            rx.id AS raw_xml_id, rx.source_filename, rx.submission_date,
-            (SELECT count(*) FROM oc_o WHERE orig_xml = rx.id)                      AS total_claims,
+        WITH """ + ORIG_CTE + """,
+        -- per-file figures computed once (the old correlated subqueries re-scanned oc for every file)
+        f_tot AS (SELECT orig_xml, count(*) AS total_claims FROM oc_o GROUP BY 1),
+        f_codes AS (SELECT x.orig_xml, array_agg(DISTINCT rad.denial_code) AS denial_codes
+                    FROM oc x CROSS JOIN LATERAL unnest(x.ra_ids) AS rid(id)
+                    JOIN remittance_activity_details rad ON rad.remittance_id_fk = rid.id
+                    WHERE x.denied > 0 AND rad.denial_code IS NOT NULL GROUP BY 1),
+        f_res AS (SELECT orig_xml, json_agg(t ORDER BY t.resubmitted_on DESC) AS resubmissions FROM (
+                    SELECT x.orig_xml, x.claim_id, x.orig_net AS net, x.paid, x.denied, x.used, x.awaiting,
+                           x.last_sub::date AS resubmitted_on, lx.source_filename AS resub_file,
+                           row_number() OVER (PARTITION BY x.orig_xml ORDER BY x.last_sub DESC NULLS LAST) AS rn
+                    FROM oc x JOIN raw_xml_store lx ON lx.id = x.last_xml WHERE x.used > 0) t
+                  WHERE t.rn <= 100 GROUP BY orig_xml),
+        f_rules AS (SELECT f.raw_xml_id, array_agg(DISTINCT f.rule_id) AS scrub_rules
+                    FROM scrub_xml_findings f JOIN raw_xml_store r2 ON r2.id = f.raw_xml_id
+                    WHERE r2.facility_id = :fid AND f.rule_id != 'ALL_CLEAR' GROUP BY 1),
+        agg AS (
+          SELECT rx.id AS raw_xml_id, rx.source_filename, rx.submission_date,
             COUNT(*) FILTER (WHERE oc.denied > 0)                                    AS denied_claims,
             COALESCE(SUM(oc.orig_net), 0)                                            AS net_with_ra,
             COALESCE(SUM(oc.paid), 0)                                                AS paid_amount,
@@ -552,24 +571,23 @@ def get_file_denial_summary(
             COUNT(*) FILTER (WHERE oc.denied > 0 AND oc.awaiting)                    AS awaiting_claims,
             COUNT(*) FILTER (WHERE oc.used > 0)                                      AS resubmitted_claims,
             MIN(oc.last_ra) FILTER (WHERE oc.denied > 0 AND NOT oc.awaiting)         AS earliest_ra_date,
-            MAX(oc.last_ra) FILTER (WHERE oc.denied > 0)                             AS latest_ra_date,
-            (SELECT array_agg(DISTINCT f.rule_id) FROM scrub_xml_findings f
-              WHERE f.raw_xml_id = rx.id AND f.rule_id != 'ALL_CLEAR')               AS scrub_rules,
-            (SELECT array_agg(DISTINCT rad.denial_code) FROM oc x
-               JOIN remittance_activity_details rad ON rad.remittance_id_fk = ANY(x.ra_ids)
-              WHERE x.orig_xml = rx.id AND x.denied > 0 AND rad.denial_code IS NOT NULL) AS denial_codes,
-            (SELECT json_agg(t ORDER BY t.resubmitted_on DESC) FROM (
-                SELECT x.claim_id, x.orig_net AS net, x.paid, x.denied, x.used, x.awaiting,
-                       x.last_sub::date AS resubmitted_on, lx.source_filename AS resub_file
-                FROM oc x JOIN raw_xml_store lx ON lx.id = x.last_xml
-                WHERE x.orig_xml = rx.id AND x.used > 0 LIMIT 100) t)                AS resubmissions
-        FROM raw_xml_store rx
-        JOIN oc ON oc.orig_xml = rx.id
-        WHERE rx.facility_id = :fid
-          AND rx.xml_type    = 'ClaimSubmission'
-        GROUP BY rx.id, rx.source_filename, rx.submission_date
-        HAVING COUNT(*) FILTER (WHERE oc.denied > 0) > 0
-        ORDER BY earliest_ra_date DESC NULLS LAST, total_denial_amount DESC
+            MAX(oc.last_ra) FILTER (WHERE oc.denied > 0)                             AS latest_ra_date
+          FROM raw_xml_store rx
+          JOIN oc ON oc.orig_xml = rx.id
+          WHERE rx.facility_id = :fid
+            AND rx.xml_type    = 'ClaimSubmission'
+          GROUP BY rx.id, rx.source_filename, rx.submission_date
+          HAVING COUNT(*) FILTER (WHERE oc.denied > 0) > 0)
+        SELECT a.raw_xml_id, a.source_filename, a.submission_date, ft.total_claims,
+               a.denied_claims, a.net_with_ra, a.paid_amount, a.total_denial_amount, a.awaiting_amount,
+               a.awaiting_claims, a.resubmitted_claims, a.earliest_ra_date, a.latest_ra_date,
+               fr.scrub_rules, fc.denial_codes, fs.resubmissions
+        FROM agg a
+        LEFT JOIN f_tot ft ON ft.orig_xml = a.raw_xml_id
+        LEFT JOIN f_codes fc ON fc.orig_xml = a.raw_xml_id
+        LEFT JOIN f_res fs ON fs.orig_xml = a.raw_xml_id
+        LEFT JOIN f_rules fr ON fr.raw_xml_id = a.raw_xml_id
+        ORDER BY a.earliest_ra_date DESC NULLS LAST, a.total_denial_amount DESC
         """),
         {"fid": facility_id},
     ).mappings().all()
@@ -736,18 +754,10 @@ def _sheet(wb, title, rows):
     ws.freeze_panes = "A2"
 
 
-@router.get("/export-all-excel")
-def export_all_excel(
-    facility_id: int,
-    date_from: Optional[date] = None,
-    date_to: Optional[date] = None,
-    db: Session = Depends(get_db),
-    user: User = Depends(get_current_user),
-):
-    """Patterns, submission files, recall queue, denial codes and rule precision for one facility and period."""
+def _build_all_excel(db: Session, user: User, facility_id: int, date_from, date_to):
+    """Patterns, submission files, recall queue, denial codes and rule precision -> (xlsx bytes, filename)."""
     import io
     from openpyxl import Workbook
-    from fastapi.responses import StreamingResponse
     from ..models import Facility
     ds, de = (str(date_from) if date_from else None), (str(date_to) if date_to else None)
     pat = get_denial_patterns(facility_id=facility_id, date_from=date_from, date_to=date_to, _=user)
@@ -776,8 +786,94 @@ def export_all_excel(
         _sheet(wb, name, rows if isinstance(rows, list) else [])
     buf = io.BytesIO()
     wb.save(buf)
-    buf.seek(0)
     code = getattr(fac, "facility_code", facility_id)
-    fn = f"Denial_intelligence_{code}_{ds or ''}_{de or ''}.xlsx".replace("__", "_")
-    return StreamingResponse(buf, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    return buf.getvalue(), f"Denial_intelligence_{code}_{ds or ''}_{de or ''}.xlsx".replace("__", "_")
+
+
+# Background export jobs: start -> poll status -> download (kept in memory for 2 hours)
+_EXPORT_JOBS: dict = {}
+_EXPORT_DIR = None
+
+
+def _export_dir():
+    global _EXPORT_DIR
+    if _EXPORT_DIR is None:
+        from pathlib import Path
+        _EXPORT_DIR = Path.home() / "ghaf_reports" / "denial_intelligence"
+        _EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+    return _EXPORT_DIR
+
+
+def _run_export_job(job_id: str, user_id: int, facility_id: int, date_from, date_to):
+    from ..database import SessionLocal
+    job = _EXPORT_JOBS[job_id]
+    db = SessionLocal()
+    try:
+        user = db.get(User, user_id)
+        data, name = _build_all_excel(db, user, facility_id, date_from, date_to)
+        path = _export_dir() / f"{job_id}.xlsx"
+        path.write_bytes(data)
+        job.update(status="done", path=str(path), filename=name, finished=time.time())
+    except Exception as exc:  # report the failure to the page instead of hanging
+        job.update(status="failed", error=str(exc)[:300], finished=time.time())
+    finally:
+        db.close()
+
+
+@router.post("/export-all-excel/start")
+def export_all_excel_start(
+    facility_id: int,
+    date_from: Optional[date] = None,
+    date_to: Optional[date] = None,
+    user: User = Depends(get_current_user),
+):
+    import threading
+    import uuid
+    now = time.time()
+    for k in [k for k, j in _EXPORT_JOBS.items() if now - j["started"] > 7200]:
+        _EXPORT_JOBS.pop(k, None)
+    for k, j in _EXPORT_JOBS.items():  # same request already running -> reuse it
+        if (j["status"] == "running" and j["user_id"] == user.id and j["facility_id"] == facility_id
+                and j["period"] == (str(date_from), str(date_to))):
+            return {"job_id": k, "status": "running"}
+    job_id = uuid.uuid4().hex
+    _EXPORT_JOBS[job_id] = {"status": "running", "user_id": user.id, "facility_id": facility_id,
+                            "period": (str(date_from), str(date_to)), "started": now}
+    threading.Thread(target=_run_export_job, args=(job_id, user.id, facility_id, date_from, date_to),
+                     daemon=True).start()
+    return {"job_id": job_id, "status": "running"}
+
+
+@router.get("/export-all-excel/status/{job_id}")
+def export_all_excel_status(job_id: str, user: User = Depends(get_current_user)):
+    j = _EXPORT_JOBS.get(job_id)
+    if not j or j["user_id"] != user.id:
+        raise HTTPException(status_code=404, detail="Export not found or expired")
+    return {"status": j["status"], "filename": j.get("filename"), "error": j.get("error"),
+            "seconds": round((j.get("finished") or time.time()) - j["started"])}
+
+
+@router.get("/export-all-excel/download/{job_id}")
+def export_all_excel_download(job_id: str, user: User = Depends(get_current_user)):
+    from fastapi.responses import FileResponse
+    j = _EXPORT_JOBS.get(job_id)
+    if not j or j["user_id"] != user.id or j["status"] != "done":
+        raise HTTPException(status_code=404, detail="Export not ready or expired")
+    return FileResponse(j["path"], filename=j["filename"],
+                        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+
+@router.get("/export-all-excel")
+def export_all_excel(
+    facility_id: int,
+    date_from: Optional[date] = None,
+    date_to: Optional[date] = None,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Direct download (kept for compatibility; the page uses the background job endpoints)."""
+    import io
+    from fastapi.responses import StreamingResponse
+    data, fn = _build_all_excel(db, user, facility_id, date_from, date_to)
+    return StreamingResponse(io.BytesIO(data), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                              headers={"Content-Disposition": f'attachment; filename="{fn}"'})

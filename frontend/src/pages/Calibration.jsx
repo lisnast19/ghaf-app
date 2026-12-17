@@ -227,20 +227,39 @@ export default function Calibration({ onPrepareResubmission: onPrepareProp } = {
     } finally { setExportingExcel(false); }
   }
 
-  const [exportingAll, setExportingAll] = useState(false);
-  async function downloadAllExcel() {
-    setExportingAll(true);
+  // Excel export runs as a background job on the server; the page polls and then shows a download link.
+  const [exportJob, setExportJob] = useState(null); // {id, status, filename, error, seconds}
+  const exportTimer = useRef(null);
+  useEffect(() => () => clearTimeout(exportTimer.current), []);
+  async function pollExport(id) {
     try {
-      const r = await apiClient.get("/calibration/export-all-excel",
-        { params: { facility_id: facilityId, ...per }, responseType: "blob" });
-      const name = (r.headers["content-disposition"] || "").match(/filename="([^"]+)"/)?.[1]
-        || `Denial_intelligence_${facilityId}.xlsx`;
+      const r = await apiClient.get(`/calibration/export-all-excel/status/${id}`);
+      setExportJob({ id, ...r.data });
+      if (r.data.status === "running") exportTimer.current = setTimeout(() => pollExport(id), 3000);
+    } catch (e) {
+      setExportJob({ id, status: "failed", error: e.response?.data?.detail || e.message });
+    }
+  }
+  async function startExport() {
+    clearTimeout(exportTimer.current);
+    try {
+      const r = await apiClient.post("/calibration/export-all-excel/start", null,
+        { params: { facility_id: facilityId, ...per } });
+      setExportJob({ id: r.data.job_id, status: "running", seconds: 0 });
+      exportTimer.current = setTimeout(() => pollExport(r.data.job_id), 2000);
+    } catch (e) {
+      setExportJob({ status: "failed", error: e.response?.data?.detail || e.message });
+    }
+  }
+  async function downloadExport() {
+    try {
+      const r = await apiClient.get(`/calibration/export-all-excel/download/${exportJob.id}`, { responseType: "blob" });
       const url = URL.createObjectURL(r.data);
-      const el = document.createElement("a"); el.href = url; el.download = name; el.click();
+      const el = document.createElement("a"); el.href = url; el.download = exportJob.filename || "Denial_intelligence.xlsx"; el.click();
       setTimeout(() => URL.revokeObjectURL(url), 5000);
     } catch (e) {
-      setError("Excel export failed: " + (e.response?.data?.detail || e.message));
-    } finally { setExportingAll(false); }
+      setExportJob((j) => ({ ...j, status: "failed", error: e.response?.data?.detail || e.message }));
+    }
   }
 
   async function loadPatterns(fid, scope = patScope, refresh = false) {
@@ -341,9 +360,17 @@ export default function Calibration({ onPrepareResubmission: onPrepareProp } = {
         >
           {loading ? "Loading…" : "Refresh"}
         </button>
-        <button onClick={downloadAllExcel} disabled={!facilityId || exportingAll} className="gh-btn gh-btn-sm">
-          {exportingAll ? "Preparing…" : "Download Excel"}
+        <button onClick={startExport} disabled={!facilityId || exportJob?.status === "running"} className="gh-btn gh-btn-sm">
+          {exportJob?.status === "running" ? `Preparing… ${exportJob.seconds || 0}s` : "Generate Excel"}
         </button>
+        {exportJob?.status === "done" && (
+          <button onClick={downloadExport} className="gh-btn-primary gh-btn-sm" title={exportJob.filename}>
+            Download ready ↓
+          </button>
+        )}
+        {exportJob?.status === "failed" && (
+          <span className="text-xs text-red-700">Excel failed: {exportJob.error}</span>
+        )}
       </div>
 
       <div className="flex flex-wrap items-center gap-2 text-xs">

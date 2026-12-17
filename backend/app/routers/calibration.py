@@ -702,3 +702,82 @@ def get_denial_patterns(
     out = dp.build(data, facility_id, _stopped(), lambda p: payer_name(p) or p)
     out["refreshing"] = busy
     return out
+
+
+# ---------------------------------------------------------------------------
+# One workbook with every tab of the Denial intelligence page
+# ---------------------------------------------------------------------------
+def _flat(v):
+    if isinstance(v, dict):
+        return "; ".join(f"{k}: {_flat(x)}" for k, x in v.items())
+    if isinstance(v, (list, tuple, set)):
+        return "; ".join(_flat(x) for x in v)
+    return v
+
+
+def _sheet(wb, title, rows):
+    from openpyxl.styles import Font, PatternFill
+    from openpyxl.utils import get_column_letter
+    ws = wb.create_sheet(title[:31])
+    rows = [r for r in (rows or []) if isinstance(r, dict)]
+    if not rows:
+        ws.append(["No data for this period"])
+        return
+    cols = list(dict.fromkeys(k for r in rows for k in r))
+    ws.append([c.replace("_", " ").title() for c in cols])
+    for c in ws[1]:
+        c.font = Font(bold=True, color="FFFFFF")
+        c.fill = PatternFill("solid", fgColor="0F4C5C")
+    for r in rows:
+        ws.append([_flat(r.get(c)) for c in cols])
+    for i, c in enumerate(cols, 1):
+        w = max(len(str(c)), *(len(str(ws.cell(j, i).value or "")) for j in range(2, min(ws.max_row, 200) + 1)))
+        ws.column_dimensions[get_column_letter(i)].width = min(max(w + 2, 10), 60)
+    ws.freeze_panes = "A2"
+
+
+@router.get("/export-all-excel")
+def export_all_excel(
+    facility_id: int,
+    date_from: Optional[date] = None,
+    date_to: Optional[date] = None,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Patterns, submission files, recall queue, denial codes and rule precision for one facility and period."""
+    import io
+    from openpyxl import Workbook
+    from fastapi.responses import StreamingResponse
+    from ..models import Facility
+    ds, de = (str(date_from) if date_from else None), (str(date_to) if date_to else None)
+    pat = get_denial_patterns(facility_id=facility_id, date_from=date_from, date_to=date_to, _=user)
+    for _i in range(90):  # patterns compute in the background on a cold cache
+        if not (pat or {}).get("warming"):
+            break
+        time.sleep(2)
+        pat = get_denial_patterns(facility_id=facility_id, date_from=date_from, date_to=date_to, _=user)
+    sheets = [
+        ("Patterns", (pat or {}).get("cards", [])),
+        ("Submission files", get_file_denial_summary(facility_id, db=db, _=user)),
+        ("Resubmission files", get_resubmission_files(facility_id, db=db, _=user)),
+        ("Recall queue", get_denial_queue(facility_id=facility_id, limit=2000, date_from=ds, date_to=de, db=db, _=user)),
+        ("Denial codes", get_denial_codes(facility_id=facility_id, limit=100, date_from=date_from, date_to=date_to, db=db, _=user)),
+        ("Rule precision", get_rule_stats(facility_id, db=db, _=user, date_from=date_from, date_to=date_to)),
+    ]
+    wb = Workbook()
+    s = wb.active
+    s.title = "About"
+    fac = db.get(Facility, facility_id)
+    s.append(["Denial intelligence export"])
+    s.append(["Facility", getattr(fac, "facility_name", facility_id)])
+    s.append(["Treatment period", f"{ds or 'default'} to {de or 'default'}"])
+    for name, rows in sheets:
+        s.append([name, len(rows) if isinstance(rows, list) else 0])
+        _sheet(wb, name, rows if isinstance(rows, list) else [])
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    code = getattr(fac, "facility_code", facility_id)
+    fn = f"Denial_intelligence_{code}_{ds or ''}_{de or ''}.xlsx".replace("__", "_")
+    return StreamingResponse(buf, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                             headers={"Content-Disposition": f'attachment; filename="{fn}"'})

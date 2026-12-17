@@ -185,10 +185,8 @@ function CycleChart({ data }) {
 export default function Dashboard() {
   const P = useMemo(presets, []);
   const [facilities, setFacilities] = useState([]);
-  // [] = all facilities (the default). Saved as a comma list; the old single-id key is ignored.
-  const [facilityIds, setFacilityIds] = useState(() => {
-    try { return (localStorage.getItem("ghaf_dash_facility_ids") || "").split(",").filter(Boolean); } catch { return []; }
-  });
+  // [] = all facilities. The Dashboard always opens on All facilities (no remembered selection).
+  const [facilityIds, setFacilityIds] = useState([]);
   const isSuperAdmin = useIsSuperAdmin();
   // drop saved ids that are not in this page's list (e.g. the hidden demo clinic, or a facility no longer allowed)
   useEffect(() => {
@@ -216,7 +214,6 @@ export default function Dashboard() {
   }, []);
 
   useEffect(() => {
-    try { localStorage.setItem("ghaf_dash_facility_ids", facilityIds.join(",")); } catch { /* private window */ }
     if (!range.from || !range.to || range.from > range.to) return;
     setLoading(true); setError(null);
     const q = new URLSearchParams({ date_from: range.from, date_to: range.to });
@@ -278,7 +275,7 @@ export default function Dashboard() {
           <span>to</span>
           <input type="date" className={field} value={range.to} min={range.from} aria-label="Encounter to"
                  onChange={(e) => setRange((r) => ({ ...r, to: e.target.value }))} />
-          <MultiSelect className="w-full min-w-0 text-ink sm:w-auto sm:min-w-[240px]" allLabel="All facilities"
+          <MultiSelect className="w-full min-w-0 sm:w-auto sm:min-w-[240px]" buttonClassName={`${field} w-full`} allLabel="All facilities"
                        options={facilities.map((f) => ({ value: String(f.id), label: f.facility_name }))}
                        value={facilityIds} onChange={setFacilityIds} />
         </div>

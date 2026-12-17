@@ -227,6 +227,22 @@ export default function Calibration({ onPrepareResubmission: onPrepareProp } = {
     } finally { setExportingExcel(false); }
   }
 
+  const [exportingAll, setExportingAll] = useState(false);
+  async function downloadAllExcel() {
+    setExportingAll(true);
+    try {
+      const r = await apiClient.get("/calibration/export-all-excel",
+        { params: { facility_id: facilityId, ...per }, responseType: "blob" });
+      const name = (r.headers["content-disposition"] || "").match(/filename="([^"]+)"/)?.[1]
+        || `Denial_intelligence_${facilityId}.xlsx`;
+      const url = URL.createObjectURL(r.data);
+      const el = document.createElement("a"); el.href = url; el.download = name; el.click();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+    } catch (e) {
+      setError("Excel export failed: " + (e.response?.data?.detail || e.message));
+    } finally { setExportingAll(false); }
+  }
+
   async function loadPatterns(fid, scope = patScope, refresh = false) {
     clearTimeout(patTimer.current);
     try {
@@ -324,6 +340,9 @@ export default function Calibration({ onPrepareResubmission: onPrepareProp } = {
           className="gh-btn gh-btn-sm"
         >
           {loading ? "Loading…" : "Refresh"}
+        </button>
+        <button onClick={downloadAllExcel} disabled={!facilityId || exportingAll} className="gh-btn gh-btn-sm">
+          {exportingAll ? "Preparing…" : "Download Excel"}
         </button>
       </div>
 

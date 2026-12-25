@@ -1,0 +1,17 @@
+/* Soft, see-through transitions on every click. Off for people who ask their device for less motion. */
+.glass { background: rgba(255, 255, 255, .88); -webkit-backdrop-filter: blur(16px) saturate(1.3); backdrop-filter: blur(16px) saturate(1.3); }
+.tn-menu { visibility: hidden; opacity: 0; transform: translateY(-6px); transition: opacity .18s ease-out, transform .18s ease-out, visibility 0s .18s; }
+.tn-menu.tn-open { visibility: visible; opacity: 1; transform: none; transition-delay: 0s; }
+button, header a, main a, input, select, summary { transition: background-color .18s ease-out, border-color .18s ease-out, color .18s ease-out, opacity .18s ease-out, transform .18s ease-out, scale .12s ease-out; }
+button:not(:disabled):active, header a:active, main a:active { opacity: .6; scale: .98; }
+@keyframes tn-in { from { opacity: 0; transform: translateY(6px); } }
+@keyframes tn-fade { from { opacity: 0; } }
+.tn-page { animation: tn-in .24s ease-out backwards; }
+main section, main table { animation: tn-fade .28s ease-out backwards; }
+[role="dialog"]:not(.fixed) { animation: tn-in .22s ease-out backwards; }
+/* Only full-screen layers fade. No blur on ordinary parents: that would trap a fixed window inside them. */
+.fixed.inset-0 { animation: tn-fade .18s ease-out backwards; }
+@media (prefers-reduced-motion: reduce) {
+  .tn-menu, .tn-page, main section, main table, [role="dialog"], .fixed.inset-0, button, header a, main a, input, select, summary { animation: none !important; transition: none !important; }
+  button:active, header a:active, main a:active { scale: none !important; }
+}

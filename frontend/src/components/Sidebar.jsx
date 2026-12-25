@@ -5,7 +5,7 @@ import BixLogo from "./BixLogo";
 import { useAuth } from "../context/AuthContext";
 
 // 16px outline icons, 1.5px stroke, currentColor
-const Icon = ({ d }) => (
+export const Icon = ({ d }) => (
   <svg
     width="16"
     height="16"
@@ -24,7 +24,7 @@ const Icon = ({ d }) => (
   </svg>
 );
 
-const ICONS = {
+export const ICONS = {
   dashboard: ["M3 3h7v9H3z", "M14 3h7v5h-7z", "M14 12h7v9h-7z", "M3 16h7v5H3z"],
   scrubber: ["M9 11l3 3 8-8", "M20 12v7a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h9"],
   monitor: ["M4 4h16v12H4z", "M8 20h8", "M12 16v4", "M7 10h2l1.5-3 3 6 1.5-3h2"],

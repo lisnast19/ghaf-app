@@ -11,7 +11,9 @@ settings = get_settings()
 
 connect_args = {"check_same_thread": False} if settings.DATABASE_URL.startswith("sqlite") else {}
 
-engine = create_engine(settings.DATABASE_URL, pool_pre_ping=True, connect_args=connect_args)
+# FastAPI runs up to 40 requests side by side; the default pool (15) made the rest queue for a connection.
+_pool = {} if settings.DATABASE_URL.startswith("sqlite") else {"pool_size": 15, "max_overflow": 25}
+engine = create_engine(settings.DATABASE_URL, pool_pre_ping=True, connect_args=connect_args, **_pool)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 

@@ -49,7 +49,7 @@ export const NAV_SECTIONS = [
     label: "Overview",
     items: [
       { to: "/", label: "Dashboard", icon: "dashboard", end: true },
-      { to: "/alerts", label: "Facility alerts", icon: "denial", badge: "alerts" },
+      { to: "/alerts", label: "Facility alerts", icon: "denial", badge: "alerts", roles: WORK },
     ],
   },
   {
@@ -80,6 +80,7 @@ export const NAV_SECTIONS = [
       { to: "/jobs", label: "Data sync & jobs", icon: "jobs", roles: ["admin", "billing_manager"] },
       { to: "/facility-settings", label: "Facility settings", icon: "settings", roles: ["admin"] },
       { to: "/users", label: "Users", icon: "users", roles: ["admin"] },
+      { to: "/sign-ups", label: "Clinic sign-ups", icon: "docreview", badge: "signups", roles: ["admin"] },
       { to: "/login-activity", label: "Login activity", icon: "login", roles: ["admin", "billing_manager"] },
       { to: "/account-security", label: "Authenticator app", icon: "shield", roles: WORK },
     ],

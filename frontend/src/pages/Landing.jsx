@@ -1,9 +1,13 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import BixLogo from "../components/BixLogo";
 import "./Landing.css";
 
-const CONTACT = "https://ghafservices.com";
+const SITE = "https://ghafservices.com";
+// The same contacts as ghafservices.com
+const EMAIL = "contact@ghafservices.com";
+const MAIL = `mailto:${EMAIL}?subject=${encodeURIComponent("Bix Lite enquiry")}`;
+const CHAT = `https://wa.me/971522031447?text=${encodeURIComponent("Hello Ghaf, I would like to know more about Bix Lite.")}`;
 const SIGN_IN = "/login";
 
 // Sample month, AED 100,000 submitted. The parts add up to the whole.
@@ -62,6 +66,29 @@ function ClaimBar() {
 const btn = "inline-flex items-center justify-center rounded-md px-5 py-3 text-[15px] font-semibold focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ghaf-600";
 const wrap = "mx-auto max-w-[1160px] px-5 sm:px-8";
 
+function TalkToGhaf() {
+  const [open, setOpen] = useState(false), box = useRef(null);
+  useEffect(() => {
+    if (!open) return;
+    const away = (e) => { if (!box.current?.contains(e.target)) setOpen(false); };
+    const esc = (e) => { if (e.key === "Escape") { setOpen(false); box.current?.querySelector("button").focus(); } };
+    document.addEventListener("mousedown", away); document.addEventListener("keydown", esc);
+    return () => { document.removeEventListener("mousedown", away); document.removeEventListener("keydown", esc); };
+  }, [open]);
+  const item = "block rounded-md px-4 py-3 hover:bg-sage focus-visible:outline focus-visible:outline-2 focus-visible:outline-ghaf-600";
+  return (
+    <div ref={box} className="relative">
+      <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className={`${btn} border border-sage-line bg-white hover:bg-sage-mint`}>Talk to Ghaf</button>
+      {open && (
+        <div className="ld-swap absolute left-0 top-full z-10 mt-2 w-72 max-w-[calc(100vw-2.5rem)] rounded-lg border border-hairline bg-white p-1.5 shadow-lg">
+          <a href={CHAT} target="_blank" rel="noreferrer" onClick={() => setOpen(false)} className={item}><span className="block font-semibold">Chat on WhatsApp</span><span className="block text-sm text-slate-600">Opens a chat with Ghaf</span></a>
+          <a href={MAIL} onClick={() => setOpen(false)} className={item}><span className="block font-semibold">Send an email</span><span className="block text-sm text-slate-600">{EMAIL}</span></a>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export default function Landing() {
   useEffect(() => {
     const before = document.title;
@@ -83,8 +110,8 @@ export default function Landing() {
             <h1 className="max-w-[17ch] text-balance font-display text-[40px] font-bold leading-[1.08] tracking-[-0.025em] sm:text-[60px]">See where every claim stands</h1>
             <p className="mt-6 max-w-[56ch] text-lg text-slate-700">Bix Lite follows your clinic's insurance claims from submission to payment: what was paid, what was denied and why, and what you are still waiting for.</p>
             <div className="mt-8 flex flex-wrap gap-3">
-              <a href={CONTACT} className={`${btn} bg-ink-deep text-white hover:bg-ghaf-800`}>Talk to Ghaf</a>
-              <Link to={SIGN_IN} className={`${btn} border border-sage-line bg-white hover:bg-sage-mint`}>Sign in</Link>
+              <Link to="/signup" className={`${btn} bg-ink-deep text-white hover:bg-ghaf-800`}>Sign up your clinic</Link>
+              <TalkToGhaf />
             </div>
             <div className="mt-12 sm:mt-16"><ClaimBar /></div>
           </div>
@@ -135,14 +162,18 @@ export default function Landing() {
         <section className="bg-sage py-14 sm:py-16">
           <div className={`${wrap} flex flex-wrap items-center justify-between gap-6`}>
             <h2 className="max-w-[24ch] text-balance font-display text-2xl font-bold tracking-[-0.01em] sm:text-3xl">Want to see it with your own claims?</h2>
-            <a href={CONTACT} className={`${btn} bg-ink-deep text-white hover:bg-ghaf-800`}>Talk to Ghaf</a>
+            <div className="flex flex-wrap gap-3">
+              <Link to="/signup" className={`${btn} bg-ink-deep text-white hover:bg-ghaf-800`}>Sign up your clinic</Link>
+              <a href={CHAT} target="_blank" rel="noreferrer" className={`${btn} border border-sage-line bg-white hover:bg-sage-mint`}>Chat on WhatsApp</a>
+              <a href={MAIL} className={`${btn} border border-sage-line bg-white hover:bg-sage-mint`}>Email us</a>
+            </div>
           </div>
         </section>
       </main>
 
       <footer className={`${wrap} flex flex-wrap items-center justify-between gap-3 py-8 text-sm text-slate-600`}>
         <span>Bix Lite, by Ghaf Business Services</span>
-        <a href={CONTACT} className="underline underline-offset-4 hover:text-ghaf-600">ghafservices.com</a>
+        <a href={SITE} className="underline underline-offset-4 hover:text-ghaf-600">ghafservices.com</a>
       </footer>
     </div>
   );

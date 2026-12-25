@@ -23,6 +23,8 @@ const Turnaround = lazy(() => import("./pages/Turnaround"));
 const Recovery = lazy(() => import("./pages/Recovery"));
 const DenialTrends = lazy(() => import("./pages/DenialTrends"));
 const AccountSecurity = lazy(() => import("./pages/AccountSecurity"));
+const Signup = lazy(() => import("./pages/Signup"));
+const SignupRequests = lazy(() => import("./pages/SignupRequests"));
 const Users = lazy(() => import("./pages/Users"));
 
 // Pages load on demand, so the first screen downloads only what it needs.
@@ -40,6 +42,7 @@ export default function App() {
     <Suspense fallback={<PageLoading />}>
     <Routes>
       <Route path="/login" element={<Login />} />
+      <Route path="/signup" element={<Signup />} />
 
       {/* Public portal — no auth required, token-gated by backend */}
       <Route path="/portal/remittance" element={<RemittancePortal />} />
@@ -54,6 +57,7 @@ export default function App() {
           <Route path="/report-packs" element={<ReportPacks />} />
           <Route path="/login-activity" element={<LoginActivity />} />
           <Route path="/users" element={<Users />} />
+          <Route path="/sign-ups" element={<SignupRequests />} />
           <Route path="/account-security" element={<AccountSecurity />} />
           <Route path="/facility-settings" element={<FacilitySettings />} />
           <Route path="/jobs" element={<Jobs />} />

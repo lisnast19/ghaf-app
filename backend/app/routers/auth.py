@@ -65,6 +65,9 @@ def login(
             )
         )
         db.commit()
+        if not user and waiting_signup(db, form_data.username, form_data.password):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                                detail="Your sign-up is waiting for Ghaf's approval. We will contact you when it is ready.")
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Incorrect email or password")
 
     if user.is_active and is_expired(user):
@@ -407,13 +410,21 @@ def update_group(group_id: int, payload: FacilityGroupIn, db: Session = Depends(
     return {"id": g.id}
 
 
+def waiting_signup(db: Session, email: str, password: str) -> bool:
+    """True only when the password is right too, so nobody can use this to look up who signed up."""
+    from sqlalchemy import text as _t
+    rows = db.execute(_t("""SELECT password_hash FROM signup_requests WHERE status = 'new' AND email = :e
+                            ORDER BY id DESC LIMIT 3"""), {"e": email.strip().lower()}).scalars().all()
+    return any(h and verify_password(password, h) for h in rows)
+
+
 # ---------------------------------------------------------------------------
 # Menu by role (Super Admin can edit). Admin-only pages are not listed: they stay Super Admin only.
 # ---------------------------------------------------------------------------
 _W = ["billing_manager", "staff", "group_admin", "facility_admin"]
 PAGES = [
     ("/", "Dashboard", _W + ["viewer"]),
-    ("/alerts", "Facility alerts", _W + ["viewer"]),
+    ("/alerts", "Facility alerts", _W),
     ("/scrubber", "Claim scrubber", _W),
     ("/doc-review", "Documentation review", _W),
     ("/dha-sync", "XML scrub monitor", _W),

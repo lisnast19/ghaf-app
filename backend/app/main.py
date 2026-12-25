@@ -17,7 +17,7 @@ import threading
 
 from .config import get_settings
 from .database import SessionLocal, init_db
-from .routers import analytics, auth, bulk_resub, dashboard, calibration, clinical_profiles, dha_sync, doc_review, facilities, packs, reports, portal, receipts, resub, scrub, turnaround, denial_trends, alerts, recovery, billing
+from .routers import analytics, auth, bulk_resub, dashboard, calibration, clinical_profiles, dha_sync, doc_review, facilities, packs, reports, portal, receipts, resub, scrub, turnaround, denial_trends, alerts, recovery, billing, signup
 from .seed import run_seed
 
 settings = get_settings()
@@ -61,6 +61,7 @@ def _prepare_doc_review() -> None:
 def on_startup() -> None:
     init_db()
     billing.ensure_table(SessionLocal().get_bind())   # before any request: every access check reads it
+    signup.ensure_table(SessionLocal().get_bind())
     db = SessionLocal()
     try:
         run_seed(db)
@@ -237,6 +238,7 @@ app.include_router(turnaround.router, dependencies=_GUARD)             # /api/tu
 app.include_router(denial_trends.router, dependencies=_GUARD)          # /api/denial-trends/* — JWT-protected
 app.include_router(alerts.router, dependencies=_GUARD)                 # /api/alerts — JWT-protected
 app.include_router(recovery.router, dependencies=_GUARD)               # /api/recovery — JWT-protected
+app.include_router(signup.router)                                     # /api/signup — sending is public; the list is admin only
 app.include_router(billing.router, dependencies=_GUARD)                # /api/billing — dates: admin only; reminders: own facilities
 
 
@@ -253,9 +255,18 @@ app.include_router(packs.router, dependencies=_GUARD)                  # /api/pa
 # the dist folder may not exist at the exact moment the module is imported.
 _DIST = Path(__file__).parent.parent.parent / "frontend" / "dist"
 
+
+class _Assets(StaticFiles):
+    """File names carry a content hash, so browsers may keep them; a new build uses new names."""
+    def file_response(self, *a, **k):
+        r = super().file_response(*a, **k)
+        r.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        return r
+
+
 # Mount /assets only if the directory exists right now (safe to add later via restart)
 if (_DIST / "assets").exists():
-    app.mount("/assets", StaticFiles(directory=str(_DIST / "assets")), name="assets")
+    app.mount("/assets", _Assets(directory=str(_DIST / "assets")), name="assets")
 
 _NO_CACHE = {"Cache-Control": "no-store, no-cache, must-revalidate"}
 

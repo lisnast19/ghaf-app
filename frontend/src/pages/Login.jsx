@@ -1,11 +1,9 @@
 import BixLogo from "../components/BixLogo";
 import { useState } from "react";
-import { useNavigate } from "react-router-dom";
 import { useAuth } from "../context/AuthContext";
 
 export default function Login() {
   const { login } = useAuth();
-  const navigate = useNavigate();
 
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -20,7 +18,7 @@ export default function Login() {
     setLoading(true);
     try {
       await login(email, password, needOtp ? otp : undefined);
-      navigate("/", { replace: true });
+      window.location.replace("/");   // full load, so a tab left open always starts on the newest version
     } catch (err) {
       const detail = err.response?.data?.detail;
       if (detail === "totp_required") {

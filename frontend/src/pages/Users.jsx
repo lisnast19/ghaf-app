@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import apiClient from "../api/client";
 import { useAuth } from "../context/AuthContext";
 import { confirmDialog } from "../utils/notify";
@@ -69,6 +70,38 @@ function genPassword() {
   return Array.from(a, (n) => chars[n % chars.length]).join("");
 }
 
+// Window fixed in the middle of the screen, so a form is always in view wherever the page is scrolled.
+// No click-outside close: a half-filled form or a one-time password must not vanish by accident.
+function Modal({ label, onClose, narrow, children }) {
+  const panel = useRef(null), close = useRef(onClose);
+  close.current = onClose;
+  useEffect(() => {
+    const back = document.activeElement, overflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    (panel.current?.querySelector("input, select") || panel.current)?.focus();
+    const key = (e) => {
+      if ([...document.querySelectorAll("[role=dialog]")].pop() !== panel.current) return;   // a confirm box is on top
+      if (e.key === "Escape") { close.current?.(); return; }
+      if (e.key !== "Tab" || !panel.current) return;
+      const els = [...panel.current.querySelectorAll("button, input, select, a[href]")].filter((x) => !x.disabled);
+      const first = els[0], last = els[els.length - 1];
+      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    };
+    document.addEventListener("keydown", key);
+    return () => { document.removeEventListener("keydown", key); document.body.style.overflow = overflow; back?.focus?.(); };
+  }, []);
+  return createPortal(
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-ink-deep/50 p-4">
+      <div ref={panel} role="dialog" aria-modal="true" aria-label={label} tabIndex={-1}
+           className={`max-h-[90vh] w-full overflow-y-auto rounded-xl bg-white p-6 shadow-xl outline-none ${narrow ? "max-w-lg" : "max-w-4xl"}`}>
+        {children}
+      </div>
+    </div>, document.body);
+}
+
+const STICKY = "sticky -bottom-6 -mx-6 -mb-6 flex gap-2 border-t border-slate-100 bg-white px-6 py-4";
+
 function PasswordField({ value, onChange }) {
   return (
     <div className="flex gap-2">
@@ -118,7 +151,7 @@ function UserForm({ initial, meta, onCancel, onSaved }) {
   };
 
   return (
-    <form onSubmit={submit} className="gh-section space-y-4">
+    <form onSubmit={submit} className="space-y-4">
       <h2 className="gh-section-title">{isNew ? "Add a user" : `Edit ${initial.email}`}</h2>
       <div className="grid gap-4 sm:grid-cols-2">
         <label className="space-y-1"><span className="gh-label">Full name</span>
@@ -151,7 +184,7 @@ function UserForm({ initial, meta, onCancel, onSaved }) {
         <AccessPicker role={f.role} meta={meta} value={acc} onChange={setAcc} />
       </div>
       {err && <p className="text-sm text-denied">{err}</p>}
-      <div className="flex gap-2">
+      <div className={STICKY}>
         <button className="gh-btn" disabled={busy}>{busy ? "Saving…" : isNew ? "Create user" : "Save"}</button>
         <button type="button" className="gh-btn-secondary" onClick={onCancel}>Cancel</button>
       </div>
@@ -187,7 +220,9 @@ function GroupsPanel({ meta, reload }) {
         ))}
       </ul>
       {edit && (
-        <form onSubmit={save} className="space-y-3 border-t border-slate-100 pt-3">
+        <Modal label="Facility group" onClose={() => { setEdit(null); setErr(null); }}>
+        <form onSubmit={save} className="space-y-3">
+          <h2 className="gh-section-title">{edit.id ? "Edit group" : "Add group"}</h2>
           <input className="gh-input w-full sm:w-80" value={edit.name} onChange={(e) => setEdit({ ...edit, name: e.target.value })} placeholder="Group name" required />
           <div className="grid gap-1 sm:grid-cols-2">
             {meta.facilities.map((f) => (
@@ -198,9 +233,112 @@ function GroupsPanel({ meta, reload }) {
             ))}
           </div>
           {err && <p className="text-sm text-denied">{err}</p>}
-          <div className="flex gap-2"><button className="gh-btn">Save group</button>
-            <button type="button" className="gh-btn-secondary" onClick={() => setEdit(null)}>Cancel</button></div>
+          <div className={STICKY}><button className="gh-btn">Save group</button>
+            <button type="button" className="gh-btn-secondary" onClick={() => { setEdit(null); setErr(null); }}>Cancel</button></div>
         </form>
+        </Modal>
+      )}
+    </section>
+  );
+}
+
+const CYCLES = { monthly: "Monthly", quarterly: "Every 3 months", yearly: "Yearly" };
+const BILL_STATUS = {
+  ok: ["Up to date", "gh-chip-brand"], due_soon: ["Due soon", "gh-chip-pending"],
+  overdue: ["Overdue", "gh-chip-denied"], cut_off: ["Access closed", "gh-chip-denied"],
+};
+const dmy = (d) => (d ? new Date(d).toLocaleDateString("en-GB", { dateStyle: "medium" }) : "");
+const addDays = (iso, n) => { const d = new Date(iso); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
+const errText = (e, d) => { const x = e.response?.data?.detail; return Array.isArray(x) ? x.map((y) => y.msg.replace(/^Value error, /, "")).join("; ") : x || d; };
+
+// Billing dates per facility. The cutoff closes the facility for its clinic logins and portal links, never for Ghaf.
+function BillingPanel({ onNotice, onError }) {
+  const [rows, setRows] = useState(null);
+  const [edit, setEdit] = useState(null);
+  const [err, setErr] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const load = () => apiClient.get("/billing").then((r) => setRows(r.data)).catch((e) => onError(errText(e, "Could not load billing")));
+  useEffect(() => { load(); }, []);
+  const put = (k) => (e) => setEdit((x) => ({ ...x, [k]: e.target.value }));
+  const save = async (e) => {
+    e.preventDefault(); setErr(null); setBusy(true);
+    try {
+      if (edit.cutoff_date <= todayISO() && !(await confirmDialog(
+        `The cutoff date is not in the future, so ${edit.name} will be closed for its clinic logins straight away. Continue?`, { okLabel: "Close access" }))) return;
+      await apiClient.put(`/billing/${edit.id}`, { cycle: edit.cycle, due_date: edit.due_date, cutoff_date: edit.cutoff_date, remind_days: Number(edit.remind_days) });
+      onNotice(`${edit.name}: billing dates saved.`); setEdit(null); load();
+    } catch (e2) { setErr(errText(e2, "Could not save")); }
+    finally { setBusy(false); }
+  };
+  const paid = async (r) => {
+    if (!(await confirmDialog(`Payment received from ${r.name} for ${dmy(r.due_date)}?\n\nNext due date: ${dmy(r.next_due)}\nAccess closes on: ${dmy(r.next_cutoff)}`,
+      { okLabel: "Mark as paid", danger: false }))) return;
+    try { await apiClient.post(`/billing/${r.id}/paid`, { due_date: r.due_date }); onNotice(`${r.name}: marked as paid. Next due date ${dmy(r.next_due)}.`); }
+    catch (e) { onError(errText(e, "Could not mark as paid")); }
+    load();
+  };
+  const remove = async () => {
+    if (!(await confirmDialog(`Remove the billing dates for ${edit.name}? There will be no reminders and no cutoff.`, { okLabel: "Remove" }))) return;
+    try { await apiClient.delete(`/billing/${edit.id}`); onNotice(`${edit.name}: billing dates removed.`); setEdit(null); load(); }
+    catch (e) { setErr(errText(e, "Could not remove")); }
+  };
+  const open = (r) => { setErr(null); setEdit({ id: r.id, name: r.name, isSet: !!r.cycle, cycle: r.cycle || "monthly", due_date: r.due_date || "", cutoff_date: r.cutoff_date || "", remind_days: r.remind_days ?? 7 }); };
+  return (
+    <section className="gh-section space-y-3">
+      <h2 className="gh-section-title">Facility billing</h2>
+      <p className="text-xs text-slate-500">
+        Clinic logins see a payment reminder before the due date. From the cutoff date the facility is closed for its
+        clinic logins and portal links until you mark it as paid. Super Admin and Ghaf staff always keep access.
+      </p>
+      <div className="overflow-x-auto">
+        <table className="min-w-full text-sm">
+          <thead className="text-left text-xs uppercase tracking-wide text-slate-500">
+            <tr><th className="py-2 pr-4">Facility</th><th className="py-2 pr-4">Cycle</th><th className="py-2 pr-4">Payment due</th>
+              <th className="py-2 pr-4">Access closes on</th><th className="py-2 pr-4">Status</th><th className="py-2" /></tr>
+          </thead>
+          <tbody className="divide-y divide-slate-100">
+            {!rows && <tr><td className="py-3 text-slate-500" colSpan={6}>Loading…</td></tr>}
+            {(rows || []).map((r) => (
+              <tr key={r.id}>
+                <td className="py-2 pr-4 text-ink">{r.name}</td>
+                <td className="py-2 pr-4 text-slate-600">{CYCLES[r.cycle] || "Not set"}</td>
+                <td className="py-2 pr-4 text-slate-600">{dmy(r.due_date)}</td>
+                <td className="py-2 pr-4 text-slate-600">{dmy(r.cutoff_date)}</td>
+                <td className="py-2 pr-4">{r.status && <span className={`gh-chip ${BILL_STATUS[r.status][1]}`}>{BILL_STATUS[r.status][0]}</span>}</td>
+                <td className="py-2">
+                  <div className="flex justify-end gap-1.5">
+                    {r.cycle && <button className="gh-btn-secondary gh-btn-sm whitespace-nowrap" onClick={() => paid(r)}>Mark as paid</button>}
+                    <button className="gh-btn-secondary gh-btn-sm whitespace-nowrap" onClick={() => open(r)}>{r.cycle ? "Edit" : "Set dates"}</button>
+                  </div>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {edit && (
+        <Modal narrow label="Billing dates" onClose={() => setEdit(null)}>
+          <form onSubmit={save} className="space-y-4">
+            <h2 className="gh-section-title">Billing: {edit.name}</h2>
+            <label className="block space-y-1"><span className="gh-label">Billing cycle</span>
+              <select className="gh-input w-full" value={edit.cycle} onChange={put("cycle")}>
+                {Object.entries(CYCLES).map(([k, l]) => <option key={k} value={k}>{l}</option>)}
+              </select></label>
+            <label className="block space-y-1"><span className="gh-label">Payment due date</span>
+              <input className="gh-input w-full" type="date" required value={edit.due_date} onChange={put("due_date")} /></label>
+            <label className="block space-y-1"><span className="gh-label">Cutoff date (access closes)</span>
+              <input className="gh-input w-full" type="date" required min={edit.due_date ? addDays(edit.due_date, 1) : undefined} value={edit.cutoff_date} onChange={put("cutoff_date")} />
+              <span className="block text-xs text-slate-500">Clinic logins lose this facility from the start of this day. It must be after the due date.</span></label>
+            <label className="block space-y-1"><span className="gh-label">Remind this many days before the due date</span>
+              <input className="gh-input w-full" type="number" min="0" max="60" required value={edit.remind_days} onChange={put("remind_days")} /></label>
+            {err && <p className="text-sm text-denied">{err}</p>}
+            <div className={STICKY}>
+              <button className="gh-btn" disabled={busy}>Save</button>
+              <button type="button" className="gh-btn-secondary" onClick={() => setEdit(null)}>Cancel</button>
+              {edit.isSet && <button type="button" className="gh-btn-secondary ml-auto" onClick={remove}>Remove dates</button>}
+            </div>
+          </form>
+        </Modal>
       )}
     </section>
   );
@@ -316,41 +454,54 @@ export default function Users() {
         {!mode && <button className="gh-btn" onClick={() => { setMode("new"); setNotice(null); }}>Add user</button>}
       </div>
 
-      {notice && (
-        <div className="gh-card border-paid/30 bg-paid/5 p-4 text-sm">
-          <p>{notice.text}</p>
-          {notice.password && (
-            <p className="mt-2 flex items-center gap-3">
-              <code className="rounded bg-white px-2 py-1 font-mono text-base">{notice.password}</code>
+      {notice?.password && (
+        <Modal narrow label="Password">
+          <div className="space-y-4 text-sm">
+            <p>{notice.text}</p>
+            <p className="flex flex-wrap items-center gap-3">
+              <code className="rounded bg-slate-50 px-2 py-1 font-mono text-base">{notice.password}</code>
               <button className="gh-btn-secondary gh-btn-sm" onClick={() => navigator.clipboard?.writeText(notice.password)}>Copy</button>
-              <span className="text-xs text-slate-500">Shown once only.</span>
             </p>
-          )}
+            <p className="text-xs text-slate-500">Shown once only. Copy it before you close this window.</p>
+            <button className="gh-btn" onClick={() => setNotice(null)}>Done</button>
+          </div>
+        </Modal>
+      )}
+      {((notice && !notice.password) || (err && !pwFor)) && (
+        <div role="status" className="fixed bottom-6 right-6 z-40 flex max-w-sm items-start gap-3 rounded-xl border border-slate-200 bg-white p-4 text-sm shadow-xl">
+          <p className={err ? "text-denied" : "text-ink"}>{err || notice.text}</p>
+          <button className="gh-btn-secondary gh-btn-sm" onClick={() => { setErr(null); setNotice(null); }}>Close</button>
         </div>
       )}
-      {err && <p className="text-sm text-denied">{err}</p>}
 
       {mode && (
+        <Modal label={mode === "new" ? "Add a user" : "Edit user"} onClose={() => setMode(null)}>
         <UserForm initial={mode === "new" ? null : mode} meta={meta} onCancel={() => setMode(null)}
           onSaved={(u, pw) => {
             setMode(null); load();
             setNotice(pw ? { text: `${u.full_name} can now sign in as ${u.email}. First password:`, password: pw }
               : { text: `${u.full_name} updated.` });
           }} />
+        </Modal>
       )}
 
       {pwFor && (
-        <form onSubmit={savePw} className="gh-section space-y-3">
+        <Modal narrow label="New password" onClose={() => { setPwFor(null); setErr(null); }}>
+        <form onSubmit={savePw} className="space-y-3">
           <h2 className="gh-section-title">New password for {pwFor.full_name}</h2>
           <PasswordField value={newPw} onChange={setNewPw} />
+          {err && <p className="text-sm text-denied">{err}</p>}
           <div className="flex gap-2">
             <button className="gh-btn">Set password</button>
-            <button type="button" className="gh-btn-secondary" onClick={() => setPwFor(null)}>Cancel</button>
+            <button type="button" className="gh-btn-secondary" onClick={() => { setPwFor(null); setErr(null); }}>Cancel</button>
           </div>
         </form>
+        </Modal>
       )}
 
       <GroupsPanel meta={meta} reload={() => { loadMeta(); load(); }} />
+
+      <BillingPanel onNotice={(t) => { setErr(null); setNotice({ text: t }); }} onError={setErr} />
 
       <MenuByRole />
 
@@ -383,7 +534,7 @@ export default function Users() {
                     {u.expires_at && <button className="gh-btn-secondary gh-btn-sm" onClick={() => act(
                       () => apiClient.patch(`/auth/users/${u.id}`, { expires_at: plusYear(u.expires_at > todayISO() ? u.expires_at : null) }),
                       `${u.full_name}: access extended by 1 year.`)}>Extend 1 year</button>}
-                    <button className="gh-btn-secondary gh-btn-sm" onClick={() => { setPwFor(u); setNewPw(genPassword()); setNotice(null); }}>Reset password</button>
+                    <button className="gh-btn-secondary gh-btn-sm" onClick={() => { setPwFor(u); setNewPw(genPassword()); setNotice(null); setErr(null); }}>Reset password</button>
                     {u.totp_enabled && <button className="gh-btn-secondary gh-btn-sm" onClick={() => reset2fa(u)}>Reset 2FA</button>}
                     {u.id !== me?.id && (
                       <button className={`gh-btn-sm ${u.is_active ? "gh-btn-danger" : "gh-btn-secondary"}`} onClick={() => toggleActive(u)}>

@@ -18,7 +18,7 @@ from sqlalchemy.orm import Session
 from ..database import get_db
 from ..models import User, LoginLog, Facility, FacilityGroup, UserFacilityAccess
 from ..schemas import Token, UserOut, UserCreate, UserUpdate, PasswordReset, UserAccess, FacilityGroupIn, LoginLogOut, TotpSetupOut, TotpCode
-from ..security import is_expired, dubai_today, allowed_facility_ids
+from ..security import is_expired, dubai_today, allowed_facility_ids, billing_blocked, BILLING_BLOCKED
 from ..security import (
     verify_password,
     hash_password,
@@ -104,6 +104,12 @@ def login(
             )
             db.commit()
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid authenticator code")
+
+    if billing_blocked(db, user):
+        db.add(LoginLog(user_id=user.id, email_attempted=form_data.username, success=False,
+                        failure_reason="payment_overdue", ip_address=ip, user_agent=user_agent))
+        db.commit()
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=BILLING_BLOCKED)
 
     user.last_login_at = datetime.utcnow()
     db.add(

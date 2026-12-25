@@ -151,7 +151,7 @@ export default function Sidebar({ open = false, onClose }) {
           <BixLogo caption="Business intelligence · by Ghaf" />
         </div>
         <nav className="flex flex-1 flex-col gap-5 overflow-y-auto" aria-label="Main">
-          {NAV_SECTIONS.map((section) => (
+          {NAV_SECTIONS.filter((section) => section.items.some(allowed)).map((section) => (
             <div key={section.label}>
               <p className="mb-1 px-3 text-[10.5px] font-semibold uppercase tracking-[0.14em] text-slate-600">
                 {section.label}

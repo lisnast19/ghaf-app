@@ -52,6 +52,10 @@ SELECT m, count(*) n, sum(net) net, count(*) FILTER (WHERE resub) resub,
        sum(net) FILTER (WHERE NOT remitted) awaiting, sum(resub_await) resub_await, count(*) FILTER (WHERE resub_await > 0.005) resub_await_n, sum(net) FILTER (WHERE NOT remitted AND age > sn_days) overdue
 FROM x GROUP BY 1 ORDER BY 1
 """
+# Same calculation, one row per facility and month: the Dashboard's months, totals and facility table all come from it.
+_SQL_FAC = (_SQL.replace("SELECT to_char(o.enc0, 'YYYY-MM') m,", "SELECT o.facility_id fid, to_char(o.enc0, 'YYYY-MM') m,")
+            .replace("SELECT m, count(*) n,", "SELECT fid, m, count(*) n,")
+            .replace("FROM x GROUP BY 1 ORDER BY 1", "FROM x GROUP BY 1, 2 ORDER BY 2, 1"))
 
 COUNTS = ("n", "resub", "full_n", "part_n", "den_n", "await_n", "overdue_n", "resub_await_n")
 AMOUNTS = ("net", "paid", "denied", "in_progress", "awaiting", "overdue", "resub_await")
@@ -133,14 +137,56 @@ def _build(db, facility_id, d0, d1):
     key = (facility_id, d0, d1)
     from ..services import claim_cycle
     claim_cycle.ensure(db)
-    rows = db.execute(text(_SQL), {"fs": list(facility_id) if facility_id else None, "d0": d0, "d1": d1 + timedelta(days=1)}).mappings().all()
-    months = [{"month": r["m"], **{k: int(r[k] or 0) for k in COUNTS}, **{k: round(float(r[k] or 0), 2) for k in AMOUNTS}}
-              for r in rows]
+    rows = db.execute(text(_SQL_FAC), {"fs": list(facility_id) if facility_id else None, "d0": d0, "d1": d1 + timedelta(days=1)}).mappings().all()
+    by_month, by_fac = {}, {}
+    for r in rows:
+        for box, k0 in ((by_month, r["m"]), (by_fac, r["fid"])):
+            c = box.setdefault(k0, dict.fromkeys(COUNTS + AMOUNTS, 0))
+            for k in COUNTS + AMOUNTS:
+                c[k] += r[k] or 0
+    shape = lambda c: {**{k: int(c[k]) for k in COUNTS}, **{k: round(float(c[k]), 2) for k in AMOUNTS}}
+    months = [{"month": m, **shape(c)} for m, c in sorted(by_month.items())]
     total = {k: sum(m[k] for m in months) for k in COUNTS + AMOUNTS}
+    from .alerts import _stopped_facilities
+    stopped = _stopped_facilities()   # service with Ghaf stopped: figures kept, never flagged
+    names = {r.id: r.facility_name for r in db.execute(text("SELECT id, facility_name FROM facilities"))}
+    facilities = sorted(({"id": f, "name": names.get(f, str(f)), "stopped": f in stopped, **shape(c)} for f, c in by_fac.items()),
+                        key=lambda x: -x["net"])
     out = {"facility_id": facility_id[0] if facility_id and len(facility_id) == 1 else None,
            "facility_ids": list(facility_id) if facility_id else None, "date_from": d0.isoformat(), "date_to": d1.isoformat(),
-           "total": total, "months": months, "as_of": time.strftime("%Y-%m-%d %H:%M")}
+           "total": total, "months": months, "facilities": facilities, "as_of": time.strftime("%Y-%m-%d %H:%M")}
     _cache[key] = (time.time(), out)
     if len(_cache) > 200:
         _cache.pop(min(_cache, key=lambda k: _cache[k][0]))
     return out
+
+
+@router.get("/denied-breakdown")
+def denied_breakdown(facility_id: Optional[str] = None, date_from: Optional[date] = None, date_to: Optional[date] = None,
+                     db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """Denied amount by reason and by payer for the chosen facilities. Same calculation as Denial trends and the
+    facility link page; the rows add up to the Dashboard's Denied figure."""
+    built = claim_cycle(facility_id, date_from, date_to, db, user)   # applies the user's facility scope
+    fids = built["facility_ids"]
+    if not fids:
+        raise HTTPException(400, "Choose a facility")
+    from .alerts import _dd_desc
+    from .denial_trends import _aggregate
+    from ..services.payer_names import payer_name
+    d0, d1 = date.fromisoformat(built["date_from"]), date.fromisoformat(built["date_to"]) + timedelta(days=1)
+    denied = float(built["total"]["denied"] or 0)
+    codes, payers = {}, {}
+    for f in fids:
+        for r in _aggregate(db, f, None, d0, d1):
+            codes[r["code"]] = codes.get(r["code"], 0.0) + r["amount"]
+            p = payer_name(r["payer"]) or r["payer"]
+            payers[p] = payers.get(p, 0.0) + r["amount"]
+
+    def top(d):   # top 7 + "Other", so the rows add up to the Denied figure
+        head = sorted(d.items(), key=lambda kv: -kv[1])[:7]
+        rest = denied - sum(v for _, v in head)
+        return [(k, v) for k, v in head if v >= 0.5] + ([("Other", rest)] if rest >= 1 else [])
+    return {"denied": denied,
+            "reasons": [{"name": k, "description": "All other reasons" if k == "Other" else _dd_desc(k), "amount": round(v, 2)}
+                        for k, v in top(codes)],
+            "payers": [{"name": k, "amount": round(v, 2)} for k, v in top(payers)]}

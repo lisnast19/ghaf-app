@@ -56,7 +56,24 @@ def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED,
                             detail="Your access has expired. Please contact Ghaf.", headers={"WWW-Authenticate": "Bearer"})
     allowed_facility_ids(db, user)   # computed once per request, kept on the user object
+    if billing_blocked(db, user):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=BILLING_BLOCKED,
+                            headers={"WWW-Authenticate": "Bearer"})
     return user
+
+
+BILLING_BLOCKED = "Access is paused because a payment is overdue. Please contact Ghaf."
+
+
+def cut_off_facility_ids(db) -> set:
+    """Facilities whose billing cutoff date has been reached (see routers/billing.py)."""
+    from sqlalchemy import text as _t
+    return set(db.execute(_t("SELECT facility_id FROM facility_billing WHERE cutoff_date <= :d"), {"d": dubai_today()}).scalars().all())
+
+
+def billing_blocked(db, user: User) -> bool:
+    """True when every facility of a clinic login is cut off, so there is nothing left to show."""
+    return not allowed_facility_ids(db, user) and bool(user.__dict__.get("_billing_cut"))
 
 
 def dubai_today():
@@ -94,7 +111,12 @@ def allowed_facility_ids(db, user: User):
         UNION
         SELECT f.id FROM user_facility_access a JOIN facilities f ON f.group_id = a.group_id
         WHERE a.user_id = :u AND a.group_id IS NOT NULL"""), {"u": user.id}).scalars().all()
-    user.__dict__["_rbac_allowed"] = set(rows)
+    allowed = set(rows)
+    if is_clinic_user(user):                 # billing cutoff closes the facility for clinic logins only
+        cut = allowed & cut_off_facility_ids(db)
+        user.__dict__["_billing_cut"] = cut
+        allowed -= cut
+    user.__dict__["_rbac_allowed"] = allowed
     return user.__dict__["_rbac_allowed"]
 
 

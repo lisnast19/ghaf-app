@@ -27,6 +27,7 @@ from sqlalchemy import and_, cast, Date, func, text as _text
 from sqlalchemy.orm import Session, aliased
 
 from app.database import get_db
+from app.security import BILLING_BLOCKED, cut_off_facility_ids
 from app.models import (
     Claim, ClaimActivity, Facility, PortalToken,
     Remittance, RemittanceActivityDetail, RawXmlStore,
@@ -53,14 +54,20 @@ def _get_portal_token(token: Optional[str] = Query(None, description="Portal acc
         raise HTTPException(status_code=401, detail="Invalid or inactive portal token")
     if pt.expires_at and pt.expires_at < date.today():
         raise HTTPException(status_code=401, detail="Portal token has expired")
+    # Billing cutoff: links stop showing a facility whose cutoff date has been reached
+    cut = cut_off_facility_ids(db)
+    open_ids = [f for f in json.loads(pt.facility_ids) if f not in cut]
+    if cut and not open_ids:
+        raise HTTPException(status_code=401, detail=BILLING_BLOCKED)
     # Update last used
     pt.last_used_at = datetime.utcnow()
     db.commit()
+    pt._open_ids = open_ids
     return pt
 
 
 def _facility_ids(pt: PortalToken) -> List[int]:
-    return json.loads(pt.facility_ids)
+    return pt._open_ids
 
 
 # ---------------------------------------------------------------------------

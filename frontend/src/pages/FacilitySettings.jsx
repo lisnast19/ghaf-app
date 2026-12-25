@@ -175,6 +175,7 @@ const FIELD_LABELS = {
   credential_key: "Credential key (DHA)", dhpo_provider_id: "DHPO provider ID", riayati_username: "Riayati username",
   riayati_password: "Riayati password", is_active: "Active", label: "Label", username: "Username",
   password: "Password", active_from: "Used from",
+  cycle: "Billing cycle", due_date: "Payment due date", cutoff_date: "Access closes on", remind_days: "Reminder days",
 };
 
 function ChangeHistory({ facilityId }) {

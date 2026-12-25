@@ -1,6 +1,7 @@
 import { Suspense, useEffect, useState } from "react";
 import { Outlet, useLocation } from "react-router-dom";
 import Sidebar, { findNavItem } from "./Sidebar";
+import BillingNotice from "./BillingNotice";
 import { useAuth } from "../context/AuthContext";
 
 export default function Layout() {
@@ -59,6 +60,7 @@ export default function Layout() {
             </button>
           </div>
         </header>
+        {["viewer", "facility_admin", "group_admin"].includes(user?.role) && <BillingNotice />}
         <main className="flex-1 overflow-y-auto bg-white px-4 py-8 lg:px-8">
           <Suspense
             fallback={

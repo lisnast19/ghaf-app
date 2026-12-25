@@ -17,7 +17,7 @@ import threading
 
 from .config import get_settings
 from .database import SessionLocal, init_db
-from .routers import analytics, auth, bulk_resub, dashboard, calibration, clinical_profiles, dha_sync, doc_review, facilities, packs, reports, portal, receipts, resub, scrub, turnaround, denial_trends, alerts, recovery
+from .routers import analytics, auth, bulk_resub, dashboard, calibration, clinical_profiles, dha_sync, doc_review, facilities, packs, reports, portal, receipts, resub, scrub, turnaround, denial_trends, alerts, recovery, billing
 from .seed import run_seed
 
 settings = get_settings()
@@ -60,6 +60,7 @@ def _prepare_doc_review() -> None:
 @app.on_event("startup")
 def on_startup() -> None:
     init_db()
+    billing.ensure_table(SessionLocal().get_bind())   # before any request: every access check reads it
     db = SessionLocal()
     try:
         run_seed(db)
@@ -236,6 +237,7 @@ app.include_router(turnaround.router, dependencies=_GUARD)             # /api/tu
 app.include_router(denial_trends.router, dependencies=_GUARD)          # /api/denial-trends/* — JWT-protected
 app.include_router(alerts.router, dependencies=_GUARD)                 # /api/alerts — JWT-protected
 app.include_router(recovery.router, dependencies=_GUARD)               # /api/recovery — JWT-protected
+app.include_router(billing.router, dependencies=_GUARD)                # /api/billing — dates: admin only; reminders: own facilities
 
 
 @app.on_event("startup")
